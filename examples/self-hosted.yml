@@ -1,0 +1,45 @@
+name: PR Database Branch (Self-Hosted Runner & Self-Signed TLS)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+jobs:
+  test:
+    if: github.event.action != 'closed'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create PR database branch
+        id: db
+        uses: db-branch/branch-action@v1
+        with:
+          host: https://db-branch.internal:7080
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
+          base: prod-masked
+          name: app-pr-${{ github.event.pull_request.number }}
+          ttl: 24h
+          if-exists: reset
+
+      - name: Run migrations and tests
+        env:
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+        run: |
+          npm ci
+          npm run migrate
+          npm test
+
+  cleanup:
+    if: github.event.action == 'closed'
+    runs-on: self-hosted
+    steps:
+      - name: Delete PR database branch
+        uses: db-branch/branch-action@v1
+        with:
+          command: delete
+          host: https://db-branch.internal:7080
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
+          name: app-pr-${{ github.event.pull_request.number }}

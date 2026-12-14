@@ -1,0 +1,25 @@
+{
+  "name": "branch-action",
+  "version": "1.0.0",
+  "description": "GitHub Action to create and delete db-branch database branches per pull request",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "test": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-lines=95 test/*.test.js",
+    "lint": "eslint src test",
+    "build": "esbuild src/index.js --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/index.js"
+  },
+  "dependencies": {
+    "@actions/core": "^3.0.1",
+    "@actions/github": "^9.1.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5"
+  },
+  "engines": {
+    "node": ">=22.8.0"
+  }
+}

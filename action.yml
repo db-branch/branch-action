@@ -1,0 +1,67 @@
+name: 'DB Branch'
+description: 'Create and delete isolated MySQL, MariaDB, or PostgreSQL database branches per pull request using db-branch.'
+author: 'db-branch'
+branding:
+  icon: 'database'
+  color: 'blue'
+
+inputs:
+  host:
+    description: 'db-branch server HTTPS URL (for example https://db.example.com:7080)'
+    required: true
+  token:
+    description: 'db-branch API token (branches scope recommended)'
+    required: true
+  command:
+    description: 'Operation to perform: "create" or "delete"'
+    required: false
+    default: 'create'
+  base:
+    description: 'Base database name to clone (required when command is "create")'
+    required: false
+  name:
+    description: 'Branch name. Defaults to "pr-<number>" on pull requests or "run-<run_id>" otherwise, normalized to db-branch rules (max 32 chars).'
+    required: false
+  ttl:
+    description: 'Branch lifetime as a Go duration (for example "24h" or "30m"). Pass empty string to use the server default.'
+    required: false
+    default: '24h'
+  record:
+    description: 'Set to "true" to record branch changes for point-in-time restore (requires the history module (no licence key needed) and a MySQL 8.0+ base).'
+    required: false
+    default: 'false'
+  ca-cert:
+    description: 'PEM-encoded CA or self-signed certificate used to verify the db-branch server TLS certificate.'
+    required: false
+  insecure-skip-tls-verify:
+    description: 'DEPRECATED / INSECURE: Set to "true" to skip TLS certificate verification. Use ca-cert instead.'
+    required: false
+    default: 'false'
+  wait-timeout:
+    description: 'Maximum time to wait for branch creation, reset, or deletion (Go duration such as "5m").'
+    required: false
+    default: '5m'
+  if-exists:
+    description: 'What to do if the branch already exists on create: "reuse", "reset", or "fail".'
+    required: false
+    default: 'reuse'
+
+outputs:
+  name:
+    description: 'Normalized branch name'
+  host:
+    description: 'Database server host'
+  port:
+    description: 'Database server port'
+  user:
+    description: 'Database username'
+  password:
+    description: 'Database password (automatically masked in logs)'
+  database:
+    description: 'Default database name parsed from the DSN (e.g. "postgres" for PostgreSQL, empty for MySQL)'
+  url:
+    description: 'Connection DSN URL including credentials (automatically masked in logs)'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.js'
