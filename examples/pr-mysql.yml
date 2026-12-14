@@ -1,0 +1,46 @@
+name: PR Database Branch (MySQL)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+jobs:
+  test:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create PR database branch
+        id: db
+        uses: db-branch/branch-action@v1
+        with:
+          host: ${{ vars.DB_BRANCH_HOST }}
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
+          base: shop-mysql
+          ttl: 24h
+
+      - name: Run schema migration and tests
+        env:
+          DB_HOST: ${{ steps.db.outputs.host }}
+          DB_PORT: ${{ steps.db.outputs.port }}
+          DB_USER: ${{ steps.db.outputs.user }}
+          DB_PASSWORD: ${{ steps.db.outputs.password }}
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+        run: |
+          # MySQL DSNs omit a default schema name; specify your schema if your tool requires one.
+          goose -dir db/migrations mysql "$DB_USER:$DB_PASSWORD@tcp($DB_HOST:$DB_PORT)/app?parseTime=true" up
+          go test ./...
+
+  cleanup:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete PR database branch
+        uses: db-branch/branch-action@v1
+        with:
+          command: delete
+          host: ${{ vars.DB_BRANCH_HOST }}
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}

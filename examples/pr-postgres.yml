@@ -1,0 +1,42 @@
+name: PR Database Branch (PostgreSQL)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+jobs:
+  test:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create or reuse PR database branch
+        id: db
+        uses: db-branch/branch-action@v1
+        with:
+          host: ${{ vars.DB_BRANCH_HOST }}
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
+          base: prod-pg
+          ttl: 24h
+          if-exists: reset
+
+      - name: Run migrations and tests
+        env:
+          DATABASE_URL: ${{ steps.db.outputs.url }}
+        run: |
+          npx prisma migrate deploy
+          npm test
+
+  cleanup:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete PR database branch
+        uses: db-branch/branch-action@v1
+        with:
+          command: delete
+          host: ${{ vars.DB_BRANCH_HOST }}
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
