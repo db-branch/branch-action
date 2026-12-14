@@ -27,7 +27,7 @@ inputs:
     required: false
     default: '24h'
   record:
-    description: 'Set to "true" to record branch changes for point-in-time restore (requires the paid history module and a MySQL base).'
+    description: 'Set to "true" to record branch changes for point-in-time restore (requires the history module (no licence key needed) and a MySQL 8.0+ base).'
     required: false
     default: 'false'
   ca-cert:

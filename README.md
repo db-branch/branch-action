@@ -55,7 +55,7 @@ By default, PR events name the branch `pr-<number>` (`run-<run_id>` on other eve
 | `base` | For `create` | — | Base database name to clone from (latest snapshot). |
 | `name` | No | `pr-<number>` / `run-<run_id>` | Branch name. Automatically normalized to db-branch rules (`a-z`, `0-9`, `-`, max 32 chars). |
 | `ttl` | No | `24h` | Branch lifetime (Go duration such as `24h` or `30m`). Pass `""` for server default. |
-| `record` | No | `false` | Record transaction history for point-in-time restore (requires paid History module and MySQL base). |
+| `record` | No | `false` | Record transaction history for point-in-time restore (requires the history module (no licence key needed) and a MySQL 8.0+ base). |
 | `ca-cert` | No | — | PEM-encoded certificate for self-signed db-branch nodes. |
 | `insecure-skip-tls-verify` | No | `false` | **Deprecated / insecure.** Disables TLS certificate verification. Prefer `ca-cert`. |
 | `wait-timeout` | No | `5m` | Maximum time to wait for branch creation, reset, or deletion. |
