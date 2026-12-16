@@ -41,6 +41,10 @@ inputs:
     description: 'Maximum time to wait for branch creation, reset, or deletion (Go duration such as "5m").'
     required: false
     default: '5m'
+  wake-timeout:
+    description: 'Maximum time to wait when resuming a paused branch (Go duration such as "120s", default "120s").'
+    required: false
+    default: '120s'
   if-exists:
     description: 'What to do if the branch already exists on create: "reuse", "reset", or "fail".'
     required: false

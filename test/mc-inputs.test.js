@@ -37,6 +37,8 @@ describe('parseCheckInputs', () => {
     assert.equal(parsed.keepOnFailure, false);
     assert.equal(parsed.ttl, '1h');
     assert.equal(parsed.waitTimeoutMs, 300_000);
+    assert.equal(parsed.wakeTimeout, '120s');
+    assert.equal(parsed.wakeTimeoutMs, 120_000);
     assert.equal(parsed.lockPollIntervalMs, 100);
     assert.equal(parsed.rowCountThreshold, 100_000);
     assert.equal(parsed.primaryName, 'mc-42-987654');
@@ -112,6 +114,33 @@ describe('parseCheckInputs', () => {
         ),
       /boolean/i,
     );
+    assert.throws(
+      () =>
+        parseCheckInputs(
+          makeCoreMock({
+            host: 'https://h:7080',
+            token: 't',
+            base: 'shop',
+            'migrate-command': 'up',
+            'wake-timeout': 'not-a-duration',
+          }),
+          { runId: 1 },
+        ),
+      /Invalid duration/i,
+    );
+
+    const customWake = parseCheckInputs(
+      makeCoreMock({
+        host: 'https://h:7080',
+        token: 't',
+        base: 'shop',
+        'migrate-command': 'up',
+        'wake-timeout': '45s',
+      }),
+      { runId: 99 },
+    );
+    assert.equal(customWake.wakeTimeout, '45s');
+    assert.equal(customWake.wakeTimeoutMs, 45_000);
   });
 
   it('resolves non-colliding branch names for long explicit names and non-PR events', () => {

@@ -1,4 +1,4 @@
-import { isForkPullRequest, parseBooleanInput } from '../action.js';
+import { isForkPullRequest, parseBooleanInput, parseWakeTimeoutInput } from '../action.js';
 import { parseDurationMs } from '../duration.js';
 import { normalizeBranchName } from '../name.js';
 import { validateHostUrl } from '../tls.js';
@@ -114,6 +114,7 @@ export function parseCheckInputs(core, context) {
   parseDurationMs(ttl);
 
   const waitTimeoutMs = parseDurationMs(core.getInput('wait-timeout').trim() || '5m');
+  const { wakeTimeout, wakeTimeoutMs } = parseWakeTimeoutInput(core.getInput('wake-timeout'));
   const lockPollIntervalMs = parseDurationMs(core.getInput('lock-poll-interval').trim() || '100ms');
   const rowCountThreshold = parseNonNegativeInt(core.getInput('row-count-threshold'), 'row-count-threshold', 100_000);
 
@@ -133,6 +134,8 @@ export function parseCheckInputs(core, context) {
     keepOnFailure,
     ttl,
     waitTimeoutMs,
+    wakeTimeout,
+    wakeTimeoutMs,
     lockPollIntervalMs,
     rowCountThreshold,
     caCert,

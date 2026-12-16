@@ -2,6 +2,24 @@ import https from 'node:https';
 import { buildHttpsOptions } from './tls.js';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_SERVER_WAKE_TIMEOUT_MS = 5 * 60 * 1000;
+
+function buildWakeQuery(options) {
+  if (!options?.wake) return '';
+  const params = new URLSearchParams({ wake: 'true' });
+  if (options.wakeTimeout) {
+    const serverTimeout =
+      options.wakeTimeoutMs && options.wakeTimeoutMs > MAX_SERVER_WAKE_TIMEOUT_MS ? '5m' : options.wakeTimeout;
+    params.set('wake_timeout', serverTimeout);
+  }
+  return `?${params.toString()}`;
+}
+
+function effectiveWakeRequestTimeout(baseMs, options) {
+  if (!options?.wake) return baseMs;
+  const wakeMs = Math.min(options.wakeTimeoutMs || 120_000, MAX_SERVER_WAKE_TIMEOUT_MS);
+  return Math.max(baseMs, wakeMs + 10_000);
+}
 
 /**
  * Scrub a secret token from arbitrary strings before logging or throwing.
@@ -72,7 +90,7 @@ export function createClient({
     keepAlive: false,
   });
 
-  function request(method, path, body) {
+  function request(method, path, body, timeoutMs = requestTimeoutMs) {
     return new Promise((resolve, reject) => {
       const targetUrl = new URL(`${baseUrl}${path}`);
       const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
@@ -84,7 +102,7 @@ export function createClient({
 
       const req = https.request(
         targetUrl,
-        { method, headers, agent, timeout: requestTimeoutMs },
+        { method, headers, agent, timeout: timeoutMs },
         (res) => {
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400) {
@@ -130,7 +148,7 @@ export function createClient({
       );
 
       req.on('timeout', () => {
-        req.destroy(new Error(`Request ${method} ${path} timed out after ${requestTimeoutMs}ms`));
+        req.destroy(new Error(`Request ${method} ${path} timed out after ${timeoutMs}ms`));
       });
       req.on('error', (err) => {
         reject(new Error(scrubToken(err.message, token)));
@@ -159,9 +177,11 @@ export function createClient({
       }
     },
 
-    async getBranch(name) {
+    async getBranch(name, options) {
+      const suffix = buildWakeQuery(options);
+      const timeoutMs = effectiveWakeRequestTimeout(requestTimeoutMs, options);
       try {
-        return await request('GET', `/v1/branches/${encodeURIComponent(name)}`);
+        return await request('GET', `/v1/branches/${encodeURIComponent(name)}${suffix}`, undefined, timeoutMs);
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
           return null;
@@ -172,6 +192,10 @@ export function createClient({
 
     resetBranch(name) {
       return request('POST', `/v1/branches/${encodeURIComponent(name)}/reset`);
+    },
+
+    resumeBranch(name) {
+      return request('POST', `/v1/branches/${encodeURIComponent(name)}/resume`);
     },
 
     async deleteBranch(name) {
@@ -186,8 +210,10 @@ export function createClient({
       }
     },
 
-    async getBranchDsn(name) {
-      const res = await request('GET', `/v1/branches/${encodeURIComponent(name)}/dsn`);
+    async getBranchDsn(name, options) {
+      const suffix = buildWakeQuery(options);
+      const timeoutMs = effectiveWakeRequestTimeout(requestTimeoutMs, options);
+      const res = await request('GET', `/v1/branches/${encodeURIComponent(name)}/dsn${suffix}`, undefined, timeoutMs);
       if (!res || typeof res.dsn !== 'string' || res.dsn.length === 0) {
         throw new Error(`API response for branch ${name} DSN is missing dsn field`);
       }

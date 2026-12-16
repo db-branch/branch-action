@@ -500,4 +500,59 @@ describe('runMigrationCheck', () => {
     assert.ok(warnReport.warnings.some((w) => /データロック待ちを/.test(w)));
     assert.equal(warnReport.maxLockWaitMs, 900);
   });
+
+  it('wakes a disposable branch if paused appears during wait in migration-check', async () => {
+    let status = 'paused';
+    let resumed = 0;
+    const client = {
+      createBranch: async ({ name }) => ({ alreadyExists: false, operation: { id: `op_c_${name}`, state: 'running' } }),
+      getOperation: async (id) => {
+        if (id === 'op_res_mc') status = 'ready';
+        return { id, state: 'succeeded' };
+      },
+      getBranch: async (name) => ({
+        name,
+        base: 'shop',
+        runtime: 'mysql@8.4.13',
+        status,
+        connection: { host: '10.0.0.95', port: 40001, user: name },
+      }),
+      resumeBranch: async () => {
+        resumed++;
+        return { id: 'op_res_mc', state: 'running' };
+      },
+      getBranchDsn: async (name) => `mysql://${name}:pw_secret@10.0.0.95:40001/`,
+      deleteBranch: async () => ({ notFound: false, operation: { id: 'op_del_mc', state: 'running' } }),
+      close: () => {},
+    };
+    const adapter = {
+      engine: 'mysql',
+      getConnectionForProbe: async () => ({ query: async () => [[]], end: async () => {} }),
+      snapshotSchema: async () => 'CREATE TABLE `shop`.`t` (`id` int NOT NULL);\n',
+      measureRowCounts: async () => [],
+      prepareStatementCapture: async () => ({ mode: 'processlist', baselineId: 0 }),
+      sampleLockWaits: async () => ({ maxWaitMs: 0, waits: [], observedAlters: [] }),
+      collectExecutedStatements: async () => [],
+      close: async () => {},
+    };
+    const core = makeCoreMock({
+      host: 'https://db.example.com:7080',
+      token: 'dbb_tok',
+      base: 'shop',
+      'migrate-command': 'echo ok',
+      comment: 'false',
+      'wake-timeout': '90s',
+    });
+    const report = await runMigrationCheck({
+      core,
+      context: { runId: 808 },
+      clientFactory: () => client,
+      mysqlAdapterFactory: () => adapter,
+      execCommandFn: async () => ({ exitCode: 0, output: '' }),
+      sleep: async () => {},
+    });
+    assert.equal(resumed, 1);
+    assert.equal(report.succeeded, true);
+    assert.equal(core.outputs.status, 'passed');
+  });
 });

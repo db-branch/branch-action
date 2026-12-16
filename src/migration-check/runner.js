@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createAndWait, deleteBranchAndWait, parseDsnOutputs } from '../action.js';
+import { createAndWait, deleteBranchAndWait, fetchBranchDsn, parseDsnOutputs } from '../action.js';
 import { createClient, scrubToken } from '../client.js';
 import { unifiedDiff } from './diff.js';
 import { parseCheckInputs } from './inputs.js';
@@ -258,6 +258,10 @@ export async function runMigrationCheck({
     ...(sleep ? { sleep } : {}),
     now,
   };
+  const wakeOptions = {
+    wakeTimeout: inputs.wakeTimeout,
+    wakeTimeoutMs: inputs.wakeTimeoutMs,
+  };
 
   const client = clientFactory({
     baseUrl: inputs.baseUrl,
@@ -279,12 +283,13 @@ export async function runMigrationCheck({
       () => {
         primaryCreated = true;
       },
+      wakeOptions,
     );
     if (!branch) {
       throw new Error(`Disposable check branch "${inputs.primaryName}" already exists`);
     }
 
-    const dsn = await client.getBranchDsn(inputs.primaryName);
+    const dsn = await fetchBranchDsn(client, inputs.primaryName, timing, wakeOptions);
     addDsnSecrets(dsn, secretsSet, (val) => core.setSecret(val));
     const outputs = parseDsnOutputs(branch, dsn, (val) => core.setSecret(val));
     secretsSet.add(outputs.password);
@@ -390,9 +395,10 @@ export async function runMigrationCheck({
             () => {
               dryRunCreated = true;
             },
+            wakeOptions,
           );
           if (dryBranch) {
-            const dryDsn = await client.getBranchDsn(inputs.dryRunName);
+            const dryDsn = await fetchBranchDsn(client, inputs.dryRunName, dryTiming, wakeOptions);
             addDsnSecrets(dryDsn, secretsSet, (val) => core.setSecret(val));
             const dryOutputs = parseDsnOutputs(dryBranch, dryDsn, (val) => core.setSecret(val));
             secretsSet.add(dryOutputs.password);

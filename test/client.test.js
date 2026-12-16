@@ -257,4 +257,45 @@ describe('DbBranchClient over HTTPS', () => {
       deadClient.close();
     }
   });
+
+  it('handles resumeBranch and optional wake query options on getBranch and getBranchDsn', async () => {
+    const seen = [];
+    handler = (req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      if (req.method === 'POST' && req.url === '/v1/branches/pr-1/resume') {
+        res.writeHead(202, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'op_resume', state: 'running' }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/branches/pr-1?wake=true&wake_timeout=90s') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ name: 'pr-1', status: 'ready' }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/v1/branches/pr-1/dsn?wake=true&wake_timeout=5m') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ dsn: 'mysql://pr-1:pw@127.0.0.1:40001/' }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'not_found', message: 'unexpected path' } }));
+    };
+
+    const client = createClient({ baseUrl, token: 'dbb_tok', caCert: certPem });
+    try {
+      const op = await client.resumeBranch('pr-1');
+      assert.equal(op.id, 'op_resume');
+      const br = await client.getBranch('pr-1', { wake: true, wakeTimeout: '90s', wakeTimeoutMs: 90_000 });
+      assert.equal(br.status, 'ready');
+      const dsn = await client.getBranchDsn('pr-1', { wake: true, wakeTimeout: '10m', wakeTimeoutMs: 600_000 });
+      assert.equal(dsn, 'mysql://pr-1:pw@127.0.0.1:40001/');
+      assert.deepEqual(seen, [
+        'POST /v1/branches/pr-1/resume',
+        'GET /v1/branches/pr-1?wake=true&wake_timeout=90s',
+        'GET /v1/branches/pr-1/dsn?wake=true&wake_timeout=5m',
+      ]);
+    } finally {
+      client.close();
+    }
+  });
 });

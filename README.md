@@ -61,6 +61,7 @@ By default, PR events name the branch `pr-<number>` (`run-<run_id>` on other eve
 | `ca-cert` | No | — | PEM-encoded certificate for self-signed db-branch nodes. |
 | `insecure-skip-tls-verify` | No | `false` | **Deprecated / insecure.** Disables TLS certificate verification. Prefer `ca-cert`. |
 | `wait-timeout` | No | `5m` | Maximum time to wait for branch creation, reset, or deletion. |
+| `wake-timeout` | No | `120s` | Maximum time to wait when resuming a paused branch. |
 | `if-exists` | No | `reuse` | Behavior when the branch already exists on `create`: `reuse`, `reset`, or `fail`. |
 
 ## Outputs
@@ -81,8 +82,8 @@ On `command: delete`, only `name` is set. Deleting a branch that does not exist 
 
 | Mode | Behavior when `pr-<number>` already exists |
 |---|---|
-| `reuse` (default) | Waits if the branch is still provisioning, then outputs its connection details as-is. Fastest when migrations are idempotent. |
-| `reset` | Resets the branch (`POST /v1/branches/{name}/reset`) back to its initial post-`init_sql` state before outputting connection details. |
+| `reuse` (default) | Waits if the branch is provisioning, resumes it if `paused` (auto-paused or manually paused) within `wake-timeout`, then outputs its connection details as-is. Works on both `db-branch` v0.8.0+ (`wake=true` / `resume`) and older servers (which ignore `wake` and use the existing `resume` API). |
+| `reset` | Resumes the branch first if `paused`, then resets it (`POST /v1/branches/{name}/reset`) back to its initial post-`init_sql` state before outputting connection details. |
 | `fail` | Fails the step immediately. |
 
 ## Self-signed TLS certificates
@@ -191,6 +192,7 @@ Connection environment variables (`DATABASE_URL`, `DB_HOST`, `DB_PORT`, `DB_USER
 | `ca-cert` | No | — | PEM certificate for self-signed TLS nodes. |
 | `insecure-skip-tls-verify` | No | `false` | Deprecated / insecure. Disables TLS verification. |
 | `wait-timeout` | No | `5m` | Maximum time to wait for branch creation or deletion. |
+| `wake-timeout` | No | `120s` | Maximum time to wait if a disposable branch is observed `paused` while waiting. |
 | `fail-on` | No | `error` | When to fail the step: `none`, `blocking-ddl`, or `error`. |
 | `comment` | No | `true` | Create or update a single PR comment with the report. |
 | `language` | No | `en` | Report language: `en` or `ja`. |
