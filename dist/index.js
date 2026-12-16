@@ -26449,6 +26449,21 @@ function buildHttpsOptions({ caCert = "", insecureSkipTlsVerify = false, warn })
 
 // src/client.js
 var DEFAULT_TIMEOUT_MS = 3e4;
+var MAX_SERVER_WAKE_TIMEOUT_MS = 5 * 60 * 1e3;
+function buildWakeQuery(options) {
+  if (!options?.wake) return "";
+  const params = new URLSearchParams({ wake: "true" });
+  if (options.wakeTimeout) {
+    const serverTimeout = options.wakeTimeoutMs && options.wakeTimeoutMs > MAX_SERVER_WAKE_TIMEOUT_MS ? "5m" : options.wakeTimeout;
+    params.set("wake_timeout", serverTimeout);
+  }
+  return `?${params.toString()}`;
+}
+function effectiveWakeRequestTimeout(baseMs, options) {
+  if (!options?.wake) return baseMs;
+  const wakeMs = Math.min(options.wakeTimeoutMs || 12e4, MAX_SERVER_WAKE_TIMEOUT_MS);
+  return Math.max(baseMs, wakeMs + 1e4);
+}
 function scrubToken(text, token) {
   const s = String(text ?? "");
   if (!token) return s;
@@ -26492,7 +26507,7 @@ function createClient({
     ...httpsOpts,
     keepAlive: false
   });
-  function request2(method, path6, body) {
+  function request2(method, path6, body, timeoutMs = requestTimeoutMs) {
     return new Promise((resolve2, reject) => {
       const targetUrl = new URL(`${baseUrl2}${path6}`);
       const payload = body !== void 0 ? Buffer.from(JSON.stringify(body), "utf8") : null;
@@ -26503,7 +26518,7 @@ function createClient({
       };
       const req = https2.request(
         targetUrl,
-        { method, headers, agent, timeout: requestTimeoutMs },
+        { method, headers, agent, timeout: timeoutMs },
         (res) => {
           const status = res.statusCode ?? 0;
           if (status >= 300 && status < 400) {
@@ -26545,7 +26560,7 @@ function createClient({
         }
       );
       req.on("timeout", () => {
-        req.destroy(new Error(`Request ${method} ${path6} timed out after ${requestTimeoutMs}ms`));
+        req.destroy(new Error(`Request ${method} ${path6} timed out after ${timeoutMs}ms`));
       });
       req.on("error", (err) => {
         reject(new Error(scrubToken(err.message, token)));
@@ -26571,9 +26586,11 @@ function createClient({
         throw err;
       }
     },
-    async getBranch(name) {
+    async getBranch(name, options) {
+      const suffix = buildWakeQuery(options);
+      const timeoutMs = effectiveWakeRequestTimeout(requestTimeoutMs, options);
       try {
-        return await request2("GET", `/v1/branches/${encodeURIComponent(name)}`);
+        return await request2("GET", `/v1/branches/${encodeURIComponent(name)}${suffix}`, void 0, timeoutMs);
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
           return null;
@@ -26583,6 +26600,9 @@ function createClient({
     },
     resetBranch(name) {
       return request2("POST", `/v1/branches/${encodeURIComponent(name)}/reset`);
+    },
+    resumeBranch(name) {
+      return request2("POST", `/v1/branches/${encodeURIComponent(name)}/resume`);
     },
     async deleteBranch(name) {
       try {
@@ -26595,8 +26615,10 @@ function createClient({
         throw err;
       }
     },
-    async getBranchDsn(name) {
-      const res = await request2("GET", `/v1/branches/${encodeURIComponent(name)}/dsn`);
+    async getBranchDsn(name, options) {
+      const suffix = buildWakeQuery(options);
+      const timeoutMs = effectiveWakeRequestTimeout(requestTimeoutMs, options);
+      const res = await request2("GET", `/v1/branches/${encodeURIComponent(name)}/dsn${suffix}`, void 0, timeoutMs);
       if (!res || typeof res.dsn !== "string" || res.dsn.length === 0) {
         throw new Error(`API response for branch ${name} DSN is missing dsn field`);
       }
@@ -26692,6 +26714,11 @@ var VALID_COMMANDS = /* @__PURE__ */ new Set(["create", "delete"]);
 var VALID_IF_EXISTS = /* @__PURE__ */ new Set(["reuse", "reset", "fail"]);
 var TRANSIENT_STATUSES = /* @__PURE__ */ new Set([502, 503, 504]);
 var TERMINAL_BAD_STATUSES = /* @__PURE__ */ new Set(["failed", "lost", "deleting"]);
+var DEFAULT_WAKE_TIMEOUT = "120s";
+function parseWakeTimeoutInput(raw) {
+  const s = String(raw ?? "").trim() || DEFAULT_WAKE_TIMEOUT;
+  return { wakeTimeout: s, wakeTimeoutMs: parseDurationMs(s) };
+}
 function defaultSleep(ms) {
   return new Promise((resolve2) => setTimeout(resolve2, ms));
 }
@@ -26750,6 +26777,7 @@ function parseInputs(core, context3) {
   }
   const waitTimeoutRaw = core.getInput("wait-timeout").trim() || "5m";
   const waitTimeoutMs = parseDurationMs(waitTimeoutRaw);
+  const { wakeTimeout, wakeTimeoutMs } = parseWakeTimeoutInput(core.getInput("wake-timeout"));
   const record = parseBooleanInput(core.getInput("record"), "record", false);
   const insecureSkipTlsVerify = parseBooleanInput(
     core.getInput("insecure-skip-tls-verify"),
@@ -26768,6 +26796,8 @@ function parseInputs(core, context3) {
     caCert,
     insecureSkipTlsVerify,
     waitTimeoutMs,
+    wakeTimeout,
+    wakeTimeoutMs,
     ifExists
   };
 }
@@ -26805,6 +26835,7 @@ function parseDsnOutputs(branch, dsn, setSecret2) {
 async function pollUntil({
   step,
   deadlineMs,
+  getDeadlineMs = null,
   initialDelayMs = 500,
   maxDelayMs = 5e3,
   sleep = defaultSleep,
@@ -26829,7 +26860,8 @@ async function pollUntil({
         throw err;
       }
     }
-    const remaining = deadlineMs - now();
+    const currentDeadlineMs = getDeadlineMs ? getDeadlineMs() : deadlineMs;
+    const remaining = currentDeadlineMs - now();
     if (remaining <= 0) {
       throw new Error(describeTimeout(lastState));
     }
@@ -26858,9 +26890,40 @@ function pollOperation(client, opId, timing) {
     }
   });
 }
-function waitForBranchReady(client, name, timing) {
+async function startWake(client, name, timing, wakeOptions) {
+  const now = timing.now || Date.now;
+  const wakeTiming = {
+    ...timing,
+    deadlineMs: now() + (wakeOptions?.wakeTimeoutMs ?? 12e4)
+  };
+  if (typeof client.resumeBranch === "function") {
+    try {
+      const op = await client.resumeBranch(name);
+      if (op?.id) {
+        await pollOperation(client, op.id, wakeTiming);
+      }
+      return wakeTiming;
+    } catch (err) {
+      if (!(err instanceof ApiError && err.status === 409 && (err.code === "in_use" || err.code === "conflict"))) {
+        throw err;
+      }
+      return wakeTiming;
+    }
+  }
+  await client.getBranch(name, {
+    wake: true,
+    wakeTimeout: wakeOptions?.wakeTimeout,
+    wakeTimeoutMs: wakeOptions?.wakeTimeoutMs
+  });
+  return wakeTiming;
+}
+function waitForBranchReady(client, name, timing, wakeOptions = null) {
+  let effectiveDeadlineMs = timing.deadlineMs;
+  const now = timing.now || Date.now;
+  let waking = false;
   return pollUntil({
     ...timing,
+    getDeadlineMs: () => effectiveDeadlineMs,
     describeTimeout: (lastState) => `Timed out waiting for branch "${name}" to become ready (${lastState})`,
     step: async () => {
       const branch = await client.getBranch(name);
@@ -26873,6 +26936,16 @@ function waitForBranchReady(client, name, timing) {
       if (TERMINAL_BAD_STATUSES.has(branch.status)) {
         const reason = branch.status_reason ? `: ${branch.status_reason}` : "";
         throw new Error(`Branch "${name}" entered status "${branch.status}"${reason}`);
+      }
+      if (branch.status === "paused" && wakeOptions) {
+        if (!waking) {
+          waking = true;
+          const wakeTiming = await startWake(client, name, { ...timing, now }, wakeOptions);
+          effectiveDeadlineMs = wakeTiming.deadlineMs;
+          return { done: false, state: "status: resuming" };
+        }
+      } else if (branch.status !== "paused") {
+        waking = false;
       }
       return { done: false, state: `status: ${branch.status}` };
     }
@@ -26891,7 +26964,26 @@ function waitForBranchDeleted(client, name, timing) {
     }
   });
 }
-async function createAndWait(client, inputs, timing, onCreated) {
+async function fetchBranchDsn(client, name, timing, wakeOptions = null) {
+  const reqOpts = wakeOptions ? {
+    wake: true,
+    wakeTimeout: wakeOptions.wakeTimeout,
+    wakeTimeoutMs: wakeOptions.wakeTimeoutMs
+  } : void 0;
+  try {
+    return await client.getBranchDsn(name, reqOpts);
+  } catch (err) {
+    if (wakeOptions && err instanceof ApiError && (err.status === 409 || err.status === 504)) {
+      const current = await client.getBranch(name);
+      if (current && current.status !== "ready") {
+        await waitForBranchReady(client, name, timing, wakeOptions);
+        return await client.getBranchDsn(name, reqOpts);
+      }
+    }
+    throw err;
+  }
+}
+async function createAndWait(client, inputs, timing, onCreated, wakeOptions = null) {
   const created = await client.createBranch({
     name: inputs.name,
     base: inputs.base,
@@ -26903,23 +26995,27 @@ async function createAndWait(client, inputs, timing, onCreated) {
   }
   onCreated?.();
   await pollOperation(client, created.operation.id, timing);
-  return waitForBranchReady(client, inputs.name, timing);
+  return waitForBranchReady(client, inputs.name, timing, wakeOptions);
 }
 async function handleCreate(client, inputs, core, timing) {
-  let branch = await createAndWait(client, inputs, timing);
+  const wakeOptions = {
+    wakeTimeout: inputs.wakeTimeout,
+    wakeTimeoutMs: inputs.wakeTimeoutMs
+  };
+  let branch = await createAndWait(client, inputs, timing, void 0, wakeOptions);
   if (!branch) {
     if (inputs.ifExists === "fail") {
       throw new Error(`Branch "${inputs.name}" already exists and if-exists is set to "fail"`);
     }
     const existing = await client.getBranch(inputs.name);
     if (!existing) {
-      branch = await createAndWait(client, inputs, timing);
+      branch = await createAndWait(client, inputs, timing, void 0, wakeOptions);
       if (!branch) {
         throw new Error(`Branch "${inputs.name}" already exists`);
       }
     } else if (existing.status === "deleting") {
       await waitForBranchDeleted(client, inputs.name, timing);
-      branch = await createAndWait(client, inputs, timing);
+      branch = await createAndWait(client, inputs, timing, void 0, wakeOptions);
       if (!branch) {
         throw new Error(`Branch "${inputs.name}" already exists`);
       }
@@ -26929,17 +27025,17 @@ async function handleCreate(client, inputs, core, timing) {
           `Existing branch "${inputs.name}" uses base "${existing.base}" instead of requested "${inputs.base}"`
         );
       }
-      const readyExisting = existing.status === "ready" ? existing : await waitForBranchReady(client, inputs.name, timing);
+      const readyExisting = existing.status === "ready" ? existing : await waitForBranchReady(client, inputs.name, timing, wakeOptions);
       if (inputs.ifExists === "reuse") {
         branch = readyExisting;
       } else {
         const resetOp = await client.resetBranch(inputs.name);
         await pollOperation(client, resetOp.id, timing);
-        branch = await waitForBranchReady(client, inputs.name, timing);
+        branch = await waitForBranchReady(client, inputs.name, timing, wakeOptions);
       }
     }
   }
-  const dsn = await client.getBranchDsn(inputs.name);
+  const dsn = await fetchBranchDsn(client, inputs.name, timing, wakeOptions);
   const outputs = parseDsnOutputs(branch, dsn, (val) => core.setSecret(val));
   for (const [key, val] of Object.entries(outputs)) {
     core.setOutput(key, val);

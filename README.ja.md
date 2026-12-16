@@ -43,6 +43,10 @@ jobs:
           ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
 ```
 
+既存ブランチの再利用（`command: create`, `if-exists: reuse`）や `migration-check` でのブランチ待機中に `paused`（自動停止または手動停止）を検知した場合は、`wake-timeout`（既定 `120s`）の範囲で自動的に起動（`resume`）してから接続情報を返します（`v0.8.0` より前の `wake` パラメータを無視するサーバーでも従来の `resume` API で同様に動作します）。
+
+`branch-action@v1` の `wake-timeout`（任意、既定 `120s`）で一時停止中ブランチの起動待機上限を指定できます。
+
 ## マイグレーション事前チェック（`db-branch/branch-action/migration-check@v1`）
 
 PR の更新ごとに使い捨ての db-branch ブランチを作り、`migrate-command` を実行して以下を **1 つの PR コメント** にまとめて更新し続けます。
@@ -93,6 +97,8 @@ jobs:
 | `migrate-command` | 必須 | — | マイグレーションコマンド（`npx prisma migrate deploy`, `bundle exec rails db:migrate`, `flyway migrate`, `atlas migrate apply` 等） |
 | `name` | 任意 | `mc-<pr>-<run_id>` | 使い捨てブランチ名接頭辞（32 文字以内に正規化） |
 | `ttl` | 任意 | `1h` | 安全網としてのブランチ TTL |
+| `wait-timeout` | 任意 | `5m` | ブランチ作成・削除の待機上限 |
+| `wake-timeout` | 任意 | `120s` | 待機中に `paused` を検知した場合の起動待機上限 |
 | `fail-on` | 任意 | `error` | 失敗条件（`none` / `blocking-ddl` / `error`） |
 | `comment` | 任意 | `true` | PR コメントの投稿・更新を行うか |
 | `language` | 任意 | `en` | コメントの言語（`en` / `ja`） |

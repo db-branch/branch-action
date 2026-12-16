@@ -36,6 +36,10 @@ inputs:
     description: 'Maximum time to wait for branch creation or deletion (Go duration such as "5m").'
     required: false
     default: '5m'
+  wake-timeout:
+    description: 'Maximum time to wait when resuming a paused branch (Go duration such as "120s", default "120s").'
+    required: false
+    default: '120s'
   fail-on:
     description: 'When to fail the step: "none", "blocking-ddl", or "error".'
     required: false

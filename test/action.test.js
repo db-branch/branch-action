@@ -657,4 +657,194 @@ describe('runAction', () => {
       /forked children exist/,
     );
   });
+
+  it('wakes paused branch on if-exists reuse (including concurrent resume 409, pre-v0.8.0 dsn 409 fallback, and reset)', async () => {
+    // 1) paused -> resumeBranch -> ready
+    let status = 'paused';
+    let resumed = 0;
+    const core1 = makeCoreMock({
+      host: 'https://db.example.com:7080',
+      token: 'dbb_tok',
+      base: 'shop',
+      'if-exists': 'reuse',
+      'wake-timeout': '90s',
+    });
+    const client1 = {
+      createBranch: async () => ({ alreadyExists: true }),
+      getBranch: async () => ({ name: 'pr-7', base: 'shop', status, connection: { host: 'node1', port: 40001, user: 'pr-7' } }),
+      resumeBranch: async () => {
+        resumed++;
+        status = 'resuming';
+        return { id: 'op_res1', state: 'running' };
+      },
+      getOperation: async () => {
+        status = 'ready';
+        return { id: 'op_res1', state: 'succeeded' };
+      },
+      getBranchDsn: async () => 'mysql://pr-7:pw7@node1:40001/',
+      close: () => {},
+    };
+    await runAction({
+      core: core1,
+      context: { payload: { pull_request: { number: 7 } } },
+      clientFactory: () => client1,
+      sleep: async () => {},
+      now: () => 0,
+    });
+    assert.equal(resumed, 1);
+    assert.equal(core1.outputs.password, 'pw7');
+
+    // 2) Concurrent wake returns 409 in_use -> keep polling until ready; pre-v0.8.0 ignores ?wake=true on /dsn -> 409 fallback triggers resume
+    let st2 = 'paused';
+    let dsnCalls = 0;
+    let resCalls2 = 0;
+    const client2 = {
+      createBranch: async () => ({ alreadyExists: true }),
+      getBranch: async () => ({ name: 'pr-8', base: 'shop', status: st2, connection: { host: 'node1', port: 40002, user: 'pr-8' } }),
+      resumeBranch: async () => {
+        resCalls2++;
+        if (resCalls2 === 1) {
+          st2 = 'resuming';
+          throw new ApiError(409, 'in_use', 'already resuming');
+        }
+        st2 = 'ready';
+        return { id: 'op_res2', state: 'running' };
+      },
+      getOperation: async () => ({ id: 'op_res2', state: 'succeeded' }),
+      getBranchDsn: async () => {
+        dsnCalls++;
+        if (dsnCalls === 1) {
+          // Simulates older server (< v0.8.0) ignoring ?wake=true and branch pausing right before /dsn
+          st2 = 'paused';
+          throw new ApiError(409, 'conflict', 'branch pr-8 is paused');
+        }
+        return 'mysql://pr-8:pw8@node1:40002/';
+      },
+      close: () => {},
+    };
+    let getPolls = 0;
+    const origGet2 = client2.getBranch;
+    client2.getBranch = async () => {
+      getPolls++;
+      const cur = await origGet2();
+      if (getPolls >= 3 && dsnCalls === 0) {
+        st2 = 'ready';
+      }
+      return cur;
+    };
+    const core2 = makeCoreMock({ host: 'https://db.example.com:7080', token: 'dbb_tok', base: 'shop', 'if-exists': 'reuse' });
+    await runAction({
+      core: core2,
+      context: { payload: { pull_request: { number: 8 } } },
+      clientFactory: () => client2,
+      sleep: async () => {},
+      now: () => 0,
+    });
+    assert.equal(dsnCalls, 2);
+    assert.equal(core2.outputs.password, 'pw8');
+
+    // 3) wake-timeout enforced independently (both shorter and longer than wait-timeout), and non-409 error on resumeBranch propagates
+    let tLong = 0;
+    let getLong = 0;
+    const longWakeClient = {
+      createBranch: async () => ({ alreadyExists: true }),
+      getBranch: async () => {
+        getLong++;
+        return {
+          name: 'pr-8b',
+          base: 'shop',
+          status: getLong >= 4 ? 'ready' : 'paused',
+          connection: { host: 'n1', port: 40001, user: 'pr-8b' },
+        };
+      },
+      resumeBranch: async () => ({ id: 'op_res_long', state: 'running' }),
+      getOperation: async () => ({ id: 'op_res_long', state: 'succeeded' }),
+      getBranchDsn: async () => 'mysql://pr-8b:pw8b@n1:40001/',
+      close: () => {},
+    };
+    const coreLong = makeCoreMock({
+      host: 'https://db.example.com:7080',
+      token: 'dbb_tok',
+      base: 'shop',
+      'wait-timeout': '200ms',
+      'wake-timeout': '5s',
+    });
+    await runAction({
+      core: coreLong,
+      context: { payload: { pull_request: { number: 88 } } },
+      clientFactory: () => longWakeClient,
+      sleep: async (ms) => {
+        tLong += ms;
+      },
+      now: () => tLong,
+    });
+    assert.ok(tLong >= 500);
+    assert.equal(coreLong.outputs.password, 'pw8b');
+
+    let t = 0;
+    const slowWakeClient = {
+      createBranch: async () => ({ alreadyExists: true }),
+      getBranch: async () => ({ name: 'pr-9', base: 'shop', status: 'paused' }),
+      resumeBranch: async () => ({ id: 'op_slow', state: 'running' }),
+      getOperation: async () => ({ id: 'op_slow', state: 'running' }),
+      close: () => {},
+    };
+    await assert.rejects(
+      () =>
+        runAction({
+          core: makeCoreMock({ host: 'https://db.example.com:7080', token: 'dbb_tok', base: 'shop', 'wake-timeout': '100ms' }),
+          context: { payload: { pull_request: { number: 9 } } },
+          clientFactory: () => slowWakeClient,
+          sleep: async (ms) => {
+            t += ms;
+          },
+          now: () => t,
+        }),
+      /timed out/i,
+    );
+
+    const errClient = {
+      createBranch: async () => ({ alreadyExists: true }),
+      getBranch: async () => ({ name: 'pr-10', base: 'shop', status: 'paused' }),
+      resumeBranch: async () => {
+        throw new ApiError(422, 'invalid_state', 'node memory full');
+      },
+      close: () => {},
+    };
+    await assert.rejects(
+      () =>
+        runAction({
+          core: makeCoreMock({ host: 'https://db.example.com:7080', token: 'dbb_tok', base: 'shop' }),
+          context: { payload: { pull_request: { number: 10 } } },
+          clientFactory: () => errClient,
+          sleep: async () => {},
+          now: () => 0,
+        }),
+      /node memory full/,
+    );
+
+    // 4) Client without resumeBranch falls back to getBranch(..., { wake: true })
+    let fbCalls = 0;
+    const fallbackClient = {
+      createBranch: async () => ({ alreadyExists: true }),
+      getBranch: async (_n, opts) => {
+        fbCalls++;
+        if (opts?.wake) {
+          return { name: 'pr-11', base: 'shop', status: 'ready', connection: { host: 'n1', port: 40001, user: 'pr-11' } };
+        }
+        return { name: 'pr-11', base: 'shop', status: fbCalls >= 3 ? 'ready' : 'paused', connection: { host: 'n1', port: 40001, user: 'pr-11' } };
+      },
+      getBranchDsn: async () => 'mysql://pr-11:pw11@n1:40001/',
+      close: () => {},
+    };
+    const coreFb = makeCoreMock({ host: 'https://db.example.com:7080', token: 'dbb_tok', base: 'shop' });
+    await runAction({
+      core: coreFb,
+      context: { payload: { pull_request: { number: 11 } } },
+      clientFactory: () => fallbackClient,
+      sleep: async () => {},
+      now: () => 0,
+    });
+    assert.equal(coreFb.outputs.password, 'pw11');
+  });
 });
