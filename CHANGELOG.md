@@ -2,7 +2,7 @@
 
 All notable changes to `db-branch/branch-action` are documented in this file.
 
-## [1.2.0] - 2026-12-17
+## [1.2.0] - 2026-12-16
 
 ### Added
 - **Auto-paused / paused branch waking**:
