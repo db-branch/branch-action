@@ -196,6 +196,40 @@ describe('createPostgresAdapter', () => {
     assert.equal(endedOnFail, true);
     await failingAdapter.close();
   });
+
+  it('filters pg_stat_activity to active client/parallel backends of current_user and excludes autovacuum/background/non-Lock waits', async () => {
+    const queries = [];
+    const client = {
+      connect: async () => {},
+      end: async () => {},
+      query: async (sql) => {
+        queries.push(sql);
+        return {
+          rows: [
+            // Even if mock returns a non-Lock or autovacuum row, JS filter must ignore it
+            { pid: 50, backend_type: 'autovacuum worker', usename: 'postgres', state: 'active', wait_event_type: 'Lock', wait_event: 'relation', wait_ms: 9000, query: 'VACUUM', locktype: 'relation', mode: 'ShareUpdateExclusiveLock', granted: false, relation: 'users' },
+            { pid: 51, backend_type: 'client backend', usename: 'u', state: 'idle', wait_event_type: 'Client', wait_event: 'ClientRead', wait_ms: 5000, query: '', locktype: null, mode: null, granted: null, relation: '' },
+            { pid: 52, backend_type: 'client backend', usename: 'other_user', state: 'active', wait_event_type: 'Lock', wait_event: 'relation', wait_ms: 7000, query: 'ALTER TABLE users ADD COLUMN z INT', locktype: 'relation', mode: 'AccessExclusiveLock', granted: false, relation: 'users' },
+          ],
+        };
+      },
+    };
+    const adapter = createPostgresAdapter({
+      clientFactory: () => client,
+      host: '127.0.0.1',
+      port: 40009,
+      user: 'u',
+      password: 'p',
+      database: 'postgres',
+    });
+    const sample = await adapter.sampleLockWaits();
+    assert.match(queries[0], /backend_type IN \('client backend', 'parallel worker'\)/);
+    assert.match(queries[0], /usename = current_user/);
+    assert.match(queries[0], /state = 'active'/);
+    assert.equal(sample.maxWaitMs, 0);
+    assert.equal(sample.waits.length, 0);
+    await adapter.close();
+  });
 });
 
 describe('analyzePostgresOnlineDdl', () => {

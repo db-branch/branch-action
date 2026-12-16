@@ -134,6 +134,7 @@ function startLockSampler(adapter, intervalMs) {
   let stopped = false;
   let stopPromise = null;
   let maxWaitMs = 0;
+  let dataLockWaitCount = 0;
   const waits = [];
   const observedAlters = new Set();
   let timer = null;
@@ -144,7 +145,8 @@ function startLockSampler(adapter, intervalMs) {
     inFlight = (async () => {
       try {
         const sample = await adapter.sampleLockWaits();
-        if (sample.maxWaitMs > maxWaitMs) maxWaitMs = sample.maxWaitMs;
+        if (Number.isFinite(sample.maxWaitMs) && sample.maxWaitMs > maxWaitMs) maxWaitMs = sample.maxWaitMs;
+        if (Number.isFinite(sample.dataLockWaitCount)) dataLockWaitCount += sample.dataLockWaitCount;
         if (Array.isArray(sample.waits)) waits.push(...sample.waits);
         for (const a of sample.observedAlters ?? []) observedAlters.add(a);
       } catch {
@@ -169,12 +171,65 @@ function startLockSampler(adapter, intervalMs) {
         }
         stopPromise = (async () => {
           if (inFlight) await inFlight;
-          return { maxWaitMs, waits, observedAlters: [...observedAlters] };
+          return { maxWaitMs, dataLockWaitCount, waits, observedAlters: [...observedAlters] };
         })();
       }
       return stopPromise;
     },
   };
+}
+
+function waitMatchesOperation(wait, op) {
+  const rel = String(wait.relation ?? '').trim();
+  const opTarget = String(op.target ?? '').trim();
+  if (rel && opTarget) {
+    const relShort = rel.split('.').pop();
+    const opTbl = opTarget.split('.').slice(0, 2).join('.');
+    const opTblShort = opTbl.split('.').pop();
+    if (opTarget === rel || opTarget.includes(rel) || (relShort && (opTblShort === relShort || opTarget.startsWith(`${rel}.`)))) {
+      return true;
+    }
+  }
+  const wq = String(wait.query ?? '').replace(/\s+/g, ' ').trim();
+  const stmt = String(op.statement ?? '').replace(/\s+/g, ' ').trim();
+  if (wq && stmt) {
+    const wqPrefix = wq.slice(0, 120);
+    const stmtPrefix = stmt.slice(0, 120);
+    if (stmt.includes(wq) || wq.includes(stmt) || stmt.startsWith(wqPrefix) || wq.startsWith(stmtPrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Aggregate per-operation lockWaitMs and overall maxLockWaitMs from a single unified calculation
+ * so the summary conclusion line and the operations table cannot disagree.
+ */
+export function aggregateLockWaits(operations, lockStats) {
+  const waits = lockStats?.waits ?? [];
+  const samplerMax = Number.isFinite(lockStats?.maxWaitMs) ? lockStats.maxWaitMs : 0;
+
+  for (const op of operations) {
+    let opWait = Number.isFinite(op.lockWaitMs) ? op.lockWaitMs : 0;
+    for (const w of waits) {
+      if (w.durationMs !== null && w.durationMs !== undefined && Number.isFinite(w.durationMs)) {
+        if (waitMatchesOperation(w, op) && w.durationMs > opWait) {
+          opWait = w.durationMs;
+        }
+      }
+    }
+    op.lockWaitMs = opWait;
+  }
+
+  if (operations.length === 1 && samplerMax > operations[0].lockWaitMs) {
+    operations[0].lockWaitMs = samplerMax;
+  }
+
+  const opsMax = operations.reduce((m, o) => Math.max(m, Number.isFinite(o.lockWaitMs) ? o.lockWaitMs : 0), 0);
+  const maxLockWaitMs = Math.max(samplerMax, opsMax);
+  const unattributedMaxWaitMs = operations.length > 0 && samplerMax > opsMax ? samplerMax : 0;
+  return { maxLockWaitMs, unattributedMaxWaitMs };
 }
 
 function isDdlStatement(sql) {
@@ -447,6 +502,25 @@ export async function runMigrationCheck({
     }
 
     const rowCountChanges = buildRowCountChanges(beforeCounts, afterCounts, touchedTables);
+    const { maxLockWaitMs, unattributedMaxWaitMs } = aggregateLockWaits(operations, lockStats);
+    const unknownDurationDataWaits = (lockStats.waits ?? []).filter(
+      (w) => w.source === 'data_lock_waits' && (w.durationMs === null || w.durationMs === undefined),
+    ).length;
+    if (unknownDurationDataWaits > 0) {
+      warnings.push(
+        inputs.language === 'ja'
+          ? `データロック待ちを ${unknownDurationDataWaits} 回観測しましたが、権限またはテーブル制約により待機時間を取得できませんでした。`
+          : `Observed ${unknownDurationDataWaits} data lock wait sample(s), but wait duration was unavailable.`,
+      );
+    }
+    if (unattributedMaxWaitMs > 0) {
+      const secs = (unattributedMaxWaitMs / 1000).toFixed(unattributedMaxWaitMs >= 10000 ? 1 : 2).replace(/\.?0+$/, '');
+      warnings.push(
+        inputs.language === 'ja'
+          ? `最大ロック待ち（${secs} 秒）には、操作表の個別 DDL に紐付かないクエリ（DML 等）での待機が含まれます。`
+          : `Max lock wait (${secs}s) includes waiting on a query (such as DML) not tied to a single DDL row.`,
+      );
+    }
     const hasBlockingDdl = operations.some((o) => o.online === 'blocking');
     const hasUnknownDdl = operations.some((o) => o.online === 'unknown');
 
@@ -462,7 +536,7 @@ export async function runMigrationCheck({
       succeeded,
       exitCode: execRes.exitCode,
       durationMs,
-      maxLockWaitMs: lockStats.maxWaitMs,
+      maxLockWaitMs,
       hasBlockingDdl,
       hasUnknownDdl,
       operations,
@@ -510,7 +584,7 @@ export async function runMigrationCheck({
     core.setOutput('status', status);
     core.setOutput('migration-count', String(operations.length));
     core.setOutput('duration-ms', String(Math.round(durationMs)));
-    core.setOutput('max-lock-wait-ms', String(Math.round(lockStats.maxWaitMs)));
+    core.setOutput('max-lock-wait-ms', String(Math.round(maxLockWaitMs)));
     core.setOutput('has-blocking-ddl', String(hasBlockingDdl));
     core.setOutput('comment-id', commentId);
     core.setOutput('comment-url', commentUrl);

@@ -55193,6 +55193,29 @@ function parseCheckInputs(core, context3) {
 // src/migration-check/mysql.js
 var import_promise = __toESM(require_promise(), 1);
 var SYSTEM_SCHEMAS = ["mysql", "information_schema", "performance_schema", "sys"];
+var EXPLICIT_LOCK_WAIT_STATES = /* @__PURE__ */ new Set([
+  "locked",
+  "system lock",
+  "waiting for table metadata lock",
+  "waiting for schema metadata lock",
+  "waiting for stored function metadata lock",
+  "waiting for stored procedure metadata lock",
+  "waiting for trigger metadata lock",
+  "waiting for event metadata lock",
+  "waiting for tablespace metadata lock",
+  "waiting for global read lock",
+  "waiting for backup lock",
+  "waiting for commit lock",
+  "waiting for table level lock",
+  "waiting for row lock",
+  "waiting for lock"
+]);
+function isRealMySQLLockWaitState(state) {
+  const s = String(state ?? "").trim().toLowerCase();
+  if (!s) return false;
+  if (EXPLICIT_LOCK_WAIT_STATES.has(s)) return true;
+  return /^waiting for [a-z0-9_ -]+ lock$/.test(s);
+}
 function qId(name) {
   return `\`${String(name).replaceAll("`", "``")}\``;
 }
@@ -55586,6 +55609,8 @@ function createMySQLAdapter({
   let connPromise = null;
   let canPerfMetadataLocks = true;
   let canPerfDataLockWaits = !isMariaDB;
+  let canInnodbTrxWait = !isMariaDB;
+  let canSysLockWaits = !isMariaDB;
   let canProcesslistTimeMs = isMariaDB;
   const observedAlters = /* @__PURE__ */ new Set();
   async function getConn() {
@@ -55802,6 +55827,7 @@ function createMySQLAdapter({
     async sampleLockWaits() {
       const waits = [];
       let maxWaitMs = 0;
+      let dataLockWaitCount = 0;
       if (canPerfMetadataLocks) {
         try {
           const rows = await querySafe(
@@ -55813,15 +55839,19 @@ function createMySQLAdapter({
                     LEFT(COALESCE(t.PROCESSLIST_INFO, ''), 500) AS query
              FROM performance_schema.metadata_locks ml
              JOIN performance_schema.threads t ON t.THREAD_ID = ml.OWNER_THREAD_ID
-             WHERE ml.LOCK_STATUS = 'PENDING'`
+             WHERE ml.LOCK_STATUS = 'PENDING'
+               AND t.TYPE = 'FOREGROUND'
+               AND t.PROCESSLIST_USER = ?
+               AND t.PROCESSLIST_ID <> CONNECTION_ID()`,
+            [user]
           );
           for (const r of rows) {
             const ms = Number(r.durationMs ?? 0);
-            if (ms > maxWaitMs) maxWaitMs = ms;
+            if (Number.isFinite(ms) && ms > maxWaitMs) maxWaitMs = ms;
             waits.push({
               source: "metadata_locks",
               pid: r.pid,
-              durationMs: ms,
+              durationMs: Number.isFinite(ms) ? ms : null,
               relation: r.objectName ? `${r.objectSchema}.${r.objectName}` : "",
               state: r.state || "PENDING",
               query: r.query || ""
@@ -55832,64 +55862,118 @@ function createMySQLAdapter({
         }
       }
       if (canPerfDataLockWaits) {
-        try {
-          const rows = await querySafe(
-            `SELECT REQUESTING_THREAD_ID AS requestingPid,
-                    BLOCKING_THREAD_ID AS blockingPid
-             FROM performance_schema.data_lock_waits`
-          );
-          for (const r of rows) {
-            waits.push({
-              source: "data_lock_waits",
-              pid: r.requestingPid,
-              blockingPid: r.blockingPid,
-              durationMs: 0,
-              relation: "",
-              state: "data_lock_wait",
-              query: ""
-            });
+        let dlwRows = [];
+        let gotWaitDuration = false;
+        if (canInnodbTrxWait) {
+          try {
+            dlwRows = await querySafe(
+              `SELECT req.PROCESSLIST_ID AS requestingPid,
+                      blk.PROCESSLIST_ID AS blockingPid,
+                      TIMESTAMPDIFF(MICROSECOND, trx.trx_wait_started, NOW(6)) / 1000.0 AS durationMs,
+                      LEFT(COALESCE(req.PROCESSLIST_INFO, ''), 500) AS query
+               FROM performance_schema.data_lock_waits dlw
+               JOIN performance_schema.threads req ON req.THREAD_ID = dlw.REQUESTING_THREAD_ID
+               LEFT JOIN performance_schema.threads blk ON blk.THREAD_ID = dlw.BLOCKING_THREAD_ID
+               LEFT JOIN information_schema.innodb_trx trx ON trx.trx_mysql_thread_id = req.PROCESSLIST_ID
+               WHERE req.PROCESSLIST_USER = ?
+                 AND req.PROCESSLIST_ID <> CONNECTION_ID()`,
+              [user]
+            );
+            gotWaitDuration = true;
+          } catch {
+            canInnodbTrxWait = false;
           }
-        } catch {
-          canPerfDataLockWaits = false;
+        }
+        if (!gotWaitDuration && canSysLockWaits) {
+          try {
+            dlwRows = await querySafe(
+              `SELECT w.waiting_pid AS requestingPid,
+                      w.blocking_pid AS blockingPid,
+                      TIME_TO_SEC(w.wait_age) * 1000 AS durationMs,
+                      LEFT(COALESCE(w.waiting_query, ''), 500) AS query
+               FROM sys.innodb_lock_waits w
+               JOIN performance_schema.threads req ON req.PROCESSLIST_ID = w.waiting_pid
+               WHERE req.PROCESSLIST_USER = ?
+                 AND w.waiting_pid <> CONNECTION_ID()`,
+              [user]
+            );
+            gotWaitDuration = true;
+          } catch {
+            canSysLockWaits = false;
+          }
+        }
+        if (!gotWaitDuration) {
+          try {
+            dlwRows = await querySafe(
+              `SELECT req.PROCESSLIST_ID AS requestingPid,
+                      blk.PROCESSLIST_ID AS blockingPid,
+                      LEFT(COALESCE(req.PROCESSLIST_INFO, ''), 500) AS query
+               FROM performance_schema.data_lock_waits dlw
+               JOIN performance_schema.threads req ON req.THREAD_ID = dlw.REQUESTING_THREAD_ID
+               LEFT JOIN performance_schema.threads blk ON blk.THREAD_ID = dlw.BLOCKING_THREAD_ID
+               WHERE req.PROCESSLIST_USER = ?
+                 AND req.PROCESSLIST_ID <> CONNECTION_ID()`,
+              [user]
+            );
+          } catch {
+            canPerfDataLockWaits = false;
+            dlwRows = [];
+          }
+        }
+        for (const r of dlwRows) {
+          dataLockWaitCount++;
+          const rawMs = r.durationMs;
+          const ms = rawMs !== void 0 && rawMs !== null && rawMs !== "" && Number.isFinite(Number(rawMs)) ? Math.max(0, Number(rawMs)) : null;
+          if (ms !== null && ms > maxWaitMs) {
+            maxWaitMs = ms;
+          }
+          waits.push({
+            source: "data_lock_waits",
+            pid: r.requestingPid,
+            blockingPid: r.blockingPid,
+            durationMs: ms,
+            relation: "",
+            state: "data_lock_wait",
+            query: r.query || ""
+          });
         }
       }
       try {
         let procRows;
+        const baseSelect = canProcesslistTimeMs ? "SELECT ID, USER, COMMAND, STATE, TIME, TIME_MS, INFO" : "SELECT ID, USER, COMMAND, STATE, TIME, INFO";
+        const whereClause = `FROM information_schema.PROCESSLIST
+             WHERE ID <> CONNECTION_ID()
+               AND USER = ?
+               AND COMMAND NOT IN ('Daemon', 'Sleep')`;
         if (canProcesslistTimeMs) {
           try {
-            procRows = await querySafe(
-              `SELECT ID, STATE, TIME, TIME_MS, INFO
-               FROM information_schema.PROCESSLIST
-               WHERE ID <> CONNECTION_ID()`
-            );
+            procRows = await querySafe(`${baseSelect} ${whereClause}`, [user]);
           } catch {
             canProcesslistTimeMs = false;
             procRows = await querySafe(
-              `SELECT ID, STATE, TIME, INFO
-               FROM information_schema.PROCESSLIST
-               WHERE ID <> CONNECTION_ID()`
+              `SELECT ID, USER, COMMAND, STATE, TIME, INFO ${whereClause}`,
+              [user]
             );
           }
         } else {
-          procRows = await querySafe(
-            `SELECT ID, STATE, TIME, INFO
-             FROM information_schema.PROCESSLIST
-             WHERE ID <> CONNECTION_ID()`
-          );
+          procRows = await querySafe(`${baseSelect} ${whereClause}`, [user]);
         }
         for (const r of procRows) {
+          if (r.USER && r.USER !== user) continue;
+          const cmd = String(r.COMMAND ?? "");
+          if (cmd === "Daemon" || cmd === "Sleep") continue;
           const state = String(r.STATE ?? "");
           const info2 = String(r.INFO ?? "").trim();
           if (info2 && isAlterTableSql(info2)) {
             observedAlters.add(info2);
           }
-          if (/waiting|lock/i.test(state)) {
+          if (isRealMySQLLockWaitState(state)) {
             const ms = r.TIME_MS !== void 0 && r.TIME_MS !== null ? Number(r.TIME_MS) : Number(r.TIME ?? 0) * 1e3;
-            if (ms > maxWaitMs) maxWaitMs = ms;
+            if (Number.isFinite(ms) && ms > maxWaitMs) maxWaitMs = ms;
             waits.push({
               source: "processlist",
               pid: r.ID,
-              durationMs: ms,
+              durationMs: Number.isFinite(ms) ? ms : null,
               relation: "",
               state,
               query: info2.slice(0, 500)
@@ -55898,7 +55982,7 @@ function createMySQLAdapter({
         }
       } catch {
       }
-      return { maxWaitMs, waits, observedAlters: [...observedAlters] };
+      return { maxWaitMs, waits, dataLockWaitCount, observedAlters: [...observedAlters] };
     },
     async collectExecutedStatements(captureCtx, extraObservedAlters = []) {
       if (captureCtx?.mode === "performance_schema") {
@@ -56669,10 +56753,16 @@ function createPostgresAdapter({
       try {
         const rows = await queryRows(`
           SELECT a.pid,
+                 a.backend_type,
+                 a.usename,
                  a.state,
                  a.wait_event_type,
                  a.wait_event,
-                 EXTRACT(EPOCH FROM (now() - COALESCE(a.state_change, a.query_start))) * 1000 AS wait_ms,
+                 CASE
+                   WHEN a.wait_event_type = 'Lock'
+                     THEN EXTRACT(EPOCH FROM (now() - COALESCE(a.state_change, a.query_start))) * 1000
+                   ELSE NULL
+                 END AS wait_ms,
                  LEFT(COALESCE(a.query, ''), 500) AS query,
                  l.locktype,
                  l.mode,
@@ -56683,15 +56773,29 @@ function createPostgresAdapter({
           LEFT JOIN pg_class c ON c.oid = l.relation
           WHERE a.datname = current_database()
             AND a.pid <> pg_backend_pid()
+            AND a.backend_type IN ('client backend', 'parallel worker')
+            AND a.usename = current_user
+            AND a.state = 'active'
         `);
         for (const r of rows) {
+          if (r.backend_type && r.backend_type !== "client backend" && r.backend_type !== "parallel worker") {
+            continue;
+          }
+          if (r.usename && r.usename !== user) {
+            continue;
+          }
+          if (r.state && r.state !== "active") {
+            continue;
+          }
           const q = String(r.query ?? "").trim();
           if (q && /^(ALTER|CREATE|DROP|TRUNCATE|REINDEX)\b/i.test(q)) {
             observedQueries.add(q);
           }
           if (r.wait_event_type === "Lock" || r.locktype && r.granted === false) {
-            const ms = Math.max(0, Number(r.wait_ms ?? 0));
-            if (ms > maxWaitMs) maxWaitMs = ms;
+            const ms = r.wait_ms !== null && r.wait_ms !== void 0 && Number.isFinite(Number(r.wait_ms)) ? Math.max(0, Number(r.wait_ms)) : null;
+            if (ms !== null && r.wait_event_type === "Lock" && ms > maxWaitMs) {
+              maxWaitMs = ms;
+            }
             const waitKey = `${r.pid}|${r.relation ?? ""}|${r.mode ?? ""}|${r.wait_event ?? ""}`;
             if (!seenWaitKeys.has(waitKey)) {
               seenWaitKeys.add(waitKey);
@@ -57012,6 +57116,7 @@ function startLockSampler(adapter, intervalMs) {
   let stopped = false;
   let stopPromise = null;
   let maxWaitMs = 0;
+  let dataLockWaitCount = 0;
   const waits = [];
   const observedAlters = /* @__PURE__ */ new Set();
   let timer = null;
@@ -57021,7 +57126,8 @@ function startLockSampler(adapter, intervalMs) {
     inFlight = (async () => {
       try {
         const sample = await adapter.sampleLockWaits();
-        if (sample.maxWaitMs > maxWaitMs) maxWaitMs = sample.maxWaitMs;
+        if (Number.isFinite(sample.maxWaitMs) && sample.maxWaitMs > maxWaitMs) maxWaitMs = sample.maxWaitMs;
+        if (Number.isFinite(sample.dataLockWaitCount)) dataLockWaitCount += sample.dataLockWaitCount;
         if (Array.isArray(sample.waits)) waits.push(...sample.waits);
         for (const a of sample.observedAlters ?? []) observedAlters.add(a);
       } catch {
@@ -57043,12 +57149,56 @@ function startLockSampler(adapter, intervalMs) {
         }
         stopPromise = (async () => {
           if (inFlight) await inFlight;
-          return { maxWaitMs, waits, observedAlters: [...observedAlters] };
+          return { maxWaitMs, dataLockWaitCount, waits, observedAlters: [...observedAlters] };
         })();
       }
       return stopPromise;
     }
   };
+}
+function waitMatchesOperation(wait, op) {
+  const rel = String(wait.relation ?? "").trim();
+  const opTarget = String(op.target ?? "").trim();
+  if (rel && opTarget) {
+    const relShort = rel.split(".").pop();
+    const opTbl = opTarget.split(".").slice(0, 2).join(".");
+    const opTblShort = opTbl.split(".").pop();
+    if (opTarget === rel || opTarget.includes(rel) || relShort && (opTblShort === relShort || opTarget.startsWith(`${rel}.`))) {
+      return true;
+    }
+  }
+  const wq = String(wait.query ?? "").replace(/\s+/g, " ").trim();
+  const stmt = String(op.statement ?? "").replace(/\s+/g, " ").trim();
+  if (wq && stmt) {
+    const wqPrefix = wq.slice(0, 120);
+    const stmtPrefix = stmt.slice(0, 120);
+    if (stmt.includes(wq) || wq.includes(stmt) || stmt.startsWith(wqPrefix) || wq.startsWith(stmtPrefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+function aggregateLockWaits(operations, lockStats) {
+  const waits = lockStats?.waits ?? [];
+  const samplerMax = Number.isFinite(lockStats?.maxWaitMs) ? lockStats.maxWaitMs : 0;
+  for (const op of operations) {
+    let opWait = Number.isFinite(op.lockWaitMs) ? op.lockWaitMs : 0;
+    for (const w of waits) {
+      if (w.durationMs !== null && w.durationMs !== void 0 && Number.isFinite(w.durationMs)) {
+        if (waitMatchesOperation(w, op) && w.durationMs > opWait) {
+          opWait = w.durationMs;
+        }
+      }
+    }
+    op.lockWaitMs = opWait;
+  }
+  if (operations.length === 1 && samplerMax > operations[0].lockWaitMs) {
+    operations[0].lockWaitMs = samplerMax;
+  }
+  const opsMax = operations.reduce((m, o) => Math.max(m, Number.isFinite(o.lockWaitMs) ? o.lockWaitMs : 0), 0);
+  const maxLockWaitMs = Math.max(samplerMax, opsMax);
+  const unattributedMaxWaitMs = operations.length > 0 && samplerMax > opsMax ? samplerMax : 0;
+  return { maxLockWaitMs, unattributedMaxWaitMs };
 }
 function isDdlStatement(sql) {
   return /^(ALTER|CREATE|DROP|TRUNCATE|RENAME)\b/i.test(String(sql ?? "").trim());
@@ -57295,6 +57445,21 @@ async function runMigrationCheck({
       }
     }
     const rowCountChanges = buildRowCountChanges(beforeCounts, afterCounts, touchedTables);
+    const { maxLockWaitMs, unattributedMaxWaitMs } = aggregateLockWaits(operations, lockStats);
+    const unknownDurationDataWaits = (lockStats.waits ?? []).filter(
+      (w) => w.source === "data_lock_waits" && (w.durationMs === null || w.durationMs === void 0)
+    ).length;
+    if (unknownDurationDataWaits > 0) {
+      warnings.push(
+        inputs.language === "ja" ? `\u30C7\u30FC\u30BF\u30ED\u30C3\u30AF\u5F85\u3061\u3092 ${unknownDurationDataWaits} \u56DE\u89B3\u6E2C\u3057\u307E\u3057\u305F\u304C\u3001\u6A29\u9650\u307E\u305F\u306F\u30C6\u30FC\u30D6\u30EB\u5236\u7D04\u306B\u3088\u308A\u5F85\u6A5F\u6642\u9593\u3092\u53D6\u5F97\u3067\u304D\u307E\u305B\u3093\u3067\u3057\u305F\u3002` : `Observed ${unknownDurationDataWaits} data lock wait sample(s), but wait duration was unavailable.`
+      );
+    }
+    if (unattributedMaxWaitMs > 0) {
+      const secs = (unattributedMaxWaitMs / 1e3).toFixed(unattributedMaxWaitMs >= 1e4 ? 1 : 2).replace(/\.?0+$/, "");
+      warnings.push(
+        inputs.language === "ja" ? `\u6700\u5927\u30ED\u30C3\u30AF\u5F85\u3061\uFF08${secs} \u79D2\uFF09\u306B\u306F\u3001\u64CD\u4F5C\u8868\u306E\u500B\u5225 DDL \u306B\u7D10\u4ED8\u304B\u306A\u3044\u30AF\u30A8\u30EA\uFF08DML \u7B49\uFF09\u3067\u306E\u5F85\u6A5F\u304C\u542B\u307E\u308C\u307E\u3059\u3002` : `Max lock wait (${secs}s) includes waiting on a query (such as DML) not tied to a single DDL row.`
+      );
+    }
     const hasBlockingDdl = operations.some((o) => o.online === "blocking");
     const hasUnknownDdl = operations.some((o) => o.online === "unknown");
     if (!succeeded && inputs.keepOnFailure) {
@@ -57308,7 +57473,7 @@ async function runMigrationCheck({
       succeeded,
       exitCode: execRes.exitCode,
       durationMs,
-      maxLockWaitMs: lockStats.maxWaitMs,
+      maxLockWaitMs,
       hasBlockingDdl,
       hasUnknownDdl,
       operations,
@@ -57352,7 +57517,7 @@ async function runMigrationCheck({
     core.setOutput("status", status);
     core.setOutput("migration-count", String(operations.length));
     core.setOutput("duration-ms", String(Math.round(durationMs)));
-    core.setOutput("max-lock-wait-ms", String(Math.round(lockStats.maxWaitMs)));
+    core.setOutput("max-lock-wait-ms", String(Math.round(maxLockWaitMs)));
     core.setOutput("has-blocking-ddl", String(hasBlockingDdl));
     core.setOutput("comment-id", commentId);
     core.setOutput("comment-url", commentUrl);

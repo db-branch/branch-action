@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildMySQLNormalizedDdl,
   createMySQLAdapter,
+  isRealMySQLLockWaitState,
   probeMySQLOnlineDdl,
   rewriteMySQLAlter,
 } from '../src/migration-check/mysql.js';
@@ -428,5 +429,86 @@ describe('probeMySQLOnlineDdl', () => {
       [{ schema: 'app', sql: 'ALTER TABLE t ADD COLUMN c BAD' }],
     );
     assert.equal(syntaxRes[0].online, 'unknown');
+  });
+
+  it('ignores non-lock-wait states and non-migration sessions, and handles data_lock_waits without mixing 0 into maxWaitMs', async () => {
+    assert.equal(isRealMySQLLockWaitState('Waiting on empty queue'), false);
+    assert.equal(isRealMySQLLockWaitState('Waiting for next activation'), false);
+    assert.equal(isRealMySQLLockWaitState('Waiting for handler commit'), false);
+    assert.equal(isRealMySQLLockWaitState('Waiting for table metadata lock'), true);
+    assert.equal(isRealMySQLLockWaitState('Waiting for table level lock'), true);
+    assert.equal(isRealMySQLLockWaitState('Locked'), true);
+    assert.equal(isRealMySQLLockWaitState('System lock'), true);
+
+    const seenSqls = [];
+    const conn = makeMockConn((sql, params) => {
+      seenSqls.push({ sql, params });
+      if (sql.includes('performance_schema.metadata_locks')) {
+        return [[]];
+      }
+      if (sql.includes('performance_schema.data_lock_waits')) {
+        if (sql.includes('information_schema.innodb_trx')) {
+          throw new Error('Access denied; you need the PROCESS privilege');
+        }
+        return [[{ requestingPid: 13, blockingPid: 12, query: 'UPDATE orders SET status = 1' }]];
+      }
+      if (sql.includes('sys.innodb_lock_waits')) {
+        throw new Error('SELECT command denied');
+      }
+      if (sql.includes('information_schema.PROCESSLIST')) {
+        // Simulate event_scheduler or daemon leaking if mock ignored SQL WHERE
+        return [
+          { ID: 2, USER: 'event_scheduler', COMMAND: 'Daemon', STATE: 'Waiting on empty queue', TIME: 5, INFO: null },
+          { ID: 9, USER: 'u', COMMAND: 'Query', STATE: 'Waiting for table metadata lock', TIME: 0, INFO: 'ALTER TABLE orders ADD COLUMN x INT' },
+        ];
+      }
+      return [[]];
+    });
+
+    const adapter = createMySQLAdapter({
+      connectionFactory: async () => conn,
+      host: '127.0.0.1',
+      port: 40001,
+      user: 'u',
+      password: 'p',
+    });
+
+    const sample = await adapter.sampleLockWaits();
+    const procQuery = seenSqls.find((q) => q.sql.includes('information_schema.PROCESSLIST'));
+    assert.match(procQuery.sql, /USER = \?/);
+    assert.match(procQuery.sql, /COMMAND NOT IN \('Daemon', 'Sleep'\)/);
+    assert.deepEqual(procQuery.params, ['u']);
+    // event_scheduler's 5s 'Waiting on empty queue' is ignored; data_lock_waits without wait time has durationMs null
+    assert.equal(sample.maxWaitMs, 0);
+    assert.equal(sample.dataLockWaitCount, 1);
+    assert.ok(sample.waits.some((w) => w.source === 'data_lock_waits' && w.durationMs === null));
+    assert.ok(!sample.waits.some((w) => w.state === 'Waiting on empty queue'));
+    await adapter.close();
+
+    // sys.innodb_lock_waits fallback enforces user & pid filter and handles empty-string wait duration
+    const sysSqls = [];
+    const sysConn = makeMockConn((sql, params) => {
+      sysSqls.push({ sql, params });
+      if (sql.includes('information_schema.innodb_trx')) throw new Error('Access denied');
+      if (sql.includes('sys.innodb_lock_waits')) {
+        return [[{ requestingPid: 31, blockingPid: 30, durationMs: '', query: 'UPDATE orders SET a=1' }]];
+      }
+      return [[]];
+    });
+    const sysAdapter = createMySQLAdapter({
+      connectionFactory: async () => sysConn,
+      host: '127.0.0.1',
+      port: 40001,
+      user: 'u',
+      password: 'p',
+    });
+    const sysSample = await sysAdapter.sampleLockWaits();
+    const sysQ = sysSqls.find((q) => q.sql.includes('sys.innodb_lock_waits'));
+    assert.match(sysQ.sql, /req\.PROCESSLIST_USER = \?/);
+    assert.match(sysQ.sql, /w\.waiting_pid <> CONNECTION_ID\(\)/);
+    assert.deepEqual(sysQ.params, ['u']);
+    assert.equal(sysSample.maxWaitMs, 0);
+    assert.equal(sysSample.waits[0].durationMs, null);
+    await sysAdapter.close();
   });
 });

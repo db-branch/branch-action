@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { runMigrationCheck } from '../src/migration-check/runner.js';
+import { aggregateLockWaits, runMigrationCheck } from '../src/migration-check/runner.js';
 
 function makeCoreMock(inputs = {}) {
   const secrets = [];
@@ -369,5 +369,135 @@ describe('runMigrationCheck', () => {
       (err) => !err.message.includes('s@cret') && !err.message.includes('s%40cret'),
     );
     assert.equal(seenUrl, 'postgres://mc-run-601:s%40cret@10.0.0.95:40009/app_db');
+  });
+
+  it('keeps conclusion maxLockWaitMs consistent with table operation lockWaitMs values', async () => {
+    const client = {
+      createBranch: async ({ name }) => ({ alreadyExists: false, operation: { id: `op_${name}`, state: 'running' } }),
+      getOperation: async (id) => ({ id, state: 'succeeded' }),
+      getBranch: async (name) => ({
+        name,
+        base: 'shop',
+        runtime: 'mysql@8.4.13',
+        status: 'ready',
+        connection: { host: '10.0.0.95', port: 40001, user: name },
+      }),
+      getBranchDsn: async (name) => `mysql://${name}:pw@10.0.0.95:40001/`,
+      deleteBranch: async () => ({ notFound: false, operation: { id: 'op_d', state: 'running' } }),
+      close: () => {},
+    };
+
+    const adapter = {
+      engine: 'mysql',
+      getConnectionForProbe: async () => ({ query: async () => [[]], end: async () => {} }),
+      snapshotSchema: async () => 'CREATE TABLE `shop`.`orders` (`id` bigint);\n',
+      measureRowCounts: async () => [{ schema: 'shop', table: 'orders', rows: 10, exact: true }],
+      prepareStatementCapture: async () => ({ mode: 'performance_schema', table: 'events_statements_history_long', baselineTimer: '0', monitorThreadId: 1 }),
+      sampleLockWaits: async () => ({
+        maxWaitMs: 650,
+        waits: [{ source: 'metadata_locks', pid: 10, durationMs: 650, relation: 'shop.orders', state: 'PENDING', query: 'ALTER TABLE orders ADD COLUMN c INT' }],
+        observedAlters: [],
+      }),
+      collectExecutedStatements: async () => [
+        { schema: 'shop', sql: 'ALTER TABLE orders ADD COLUMN c INT', durationMs: 700, lockTimeMs: 120, rowsAffected: 0 },
+        { schema: 'shop', sql: 'ALTER TABLE users ADD COLUMN d INT', durationMs: 50, lockTimeMs: 900, rowsAffected: 0 },
+      ],
+      close: async () => {},
+    };
+
+    let commentBody = '';
+    const core = makeCoreMock({
+      host: 'https://db.example.com:7080',
+      token: 'dbb_tok',
+      base: 'shop',
+      'migrate-command': 'echo ok',
+      'github-token': 'ghs_tok',
+      language: 'ja',
+      'lock-poll-interval': '10ms',
+    });
+
+    const report = await runMigrationCheck({
+      core,
+      context: { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { number: 33 } }, runId: 700 },
+      clientFactory: () => client,
+      mysqlAdapterFactory: () => adapter,
+      dryRunProbeFn: async (_conn, stmts) => stmts.map((s) => ({ ...s, online: 'instant', reason: '' })),
+      execCommandFn: async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return { exitCode: 0, output: '' };
+      },
+      octokitFactory: () => ({
+        rest: {
+          issues: {
+            listComments: async () => ({ data: [] }),
+            createComment: async ({ body }) => {
+              commentBody = body;
+              return { data: { id: 1, html_url: 'https://github.com/o/r/pull/33#issuecomment-1' } };
+            },
+          },
+        },
+      }),
+      sleep: async () => {},
+    });
+
+    // orders got sampler's 650ms (>120ms lockTimeMs); users got 900ms lockTimeMs -> overall max is 900ms in BOTH conclusion & table!
+    assert.equal(report.operations[0].lockWaitMs, 650);
+    assert.equal(report.operations[1].lockWaitMs, 900);
+    assert.equal(report.maxLockWaitMs, 900);
+    assert.equal(core.outputs['max-lock-wait-ms'], '900');
+    assert.match(commentBody, /ロック待ち最大 0\.9 秒/);
+
+    // aggregateLockWaits: single op inherits samplerMax; multi-op flags unattributed wait
+    const singleOps = [{ target: 'shop.orders', statement: 'ALTER TABLE orders ADD COLUMN a INT', lockWaitMs: 0 }];
+    assert.deepEqual(aggregateLockWaits(singleOps, { maxWaitMs: 450, waits: [] }), {
+      maxLockWaitMs: 450,
+      unattributedMaxWaitMs: 0,
+    });
+    assert.equal(singleOps[0].lockWaitMs, 450);
+
+    const multiOps = [
+      { target: 'shop.a', statement: 'ALTER TABLE a ADD COLUMN x INT', lockWaitMs: 10 },
+      { target: 'shop.b', statement: 'ALTER TABLE b ADD COLUMN y INT', lockWaitMs: 20 },
+    ];
+    assert.deepEqual(
+      aggregateLockWaits(multiOps, {
+        maxWaitMs: 800,
+        waits: [{ source: 'processlist', durationMs: 800, relation: '', query: 'UPDATE orders SET z=1' }],
+      }),
+      { maxLockWaitMs: 800, unattributedMaxWaitMs: 800 },
+    );
+
+    // data_lock_waits unknown duration warns even when another DDL had lockTimeMs > 0
+    const warnAdapter = {
+      ...adapter,
+      sampleLockWaits: async () => ({
+        maxWaitMs: 0,
+        dataLockWaitCount: 1,
+        waits: [{ source: 'data_lock_waits', pid: 10, durationMs: null, relation: '', state: 'data_lock_wait', query: '' }],
+        observedAlters: [],
+      }),
+    };
+    const warnReport = await runMigrationCheck({
+      core: makeCoreMock({
+        host: 'https://db.example.com:7080',
+        token: 'dbb_tok',
+        base: 'shop',
+        'migrate-command': 'echo ok',
+        comment: 'false',
+        language: 'ja',
+        'lock-poll-interval': '10ms',
+      }),
+      context: { runId: 701 },
+      clientFactory: () => client,
+      mysqlAdapterFactory: () => warnAdapter,
+      dryRunProbeFn: async (_conn, stmts) => stmts.map((s) => ({ ...s, online: 'instant', reason: '' })),
+      execCommandFn: async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return { exitCode: 0, output: '' };
+      },
+      sleep: async () => {},
+    });
+    assert.ok(warnReport.warnings.some((w) => /データロック待ちを/.test(w)));
+    assert.equal(warnReport.maxLockWaitMs, 900);
   });
 });

@@ -2,6 +2,35 @@ import mysql from 'mysql2/promise';
 
 const SYSTEM_SCHEMAS = ['mysql', 'information_schema', 'performance_schema', 'sys'];
 
+const EXPLICIT_LOCK_WAIT_STATES = new Set([
+  'locked',
+  'system lock',
+  'waiting for table metadata lock',
+  'waiting for schema metadata lock',
+  'waiting for stored function metadata lock',
+  'waiting for stored procedure metadata lock',
+  'waiting for trigger metadata lock',
+  'waiting for event metadata lock',
+  'waiting for tablespace metadata lock',
+  'waiting for global read lock',
+  'waiting for backup lock',
+  'waiting for commit lock',
+  'waiting for table level lock',
+  'waiting for row lock',
+  'waiting for lock',
+]);
+
+/**
+ * Return true only when a MySQL/MariaDB PROCESSLIST STATE represents an actual lock wait
+ * (excluding daemon/queue idle states such as "Waiting on empty queue").
+ */
+export function isRealMySQLLockWaitState(state) {
+  const s = String(state ?? '').trim().toLowerCase();
+  if (!s) return false;
+  if (EXPLICIT_LOCK_WAIT_STATES.has(s)) return true;
+  return /^waiting for [a-z0-9_ -]+ lock$/.test(s);
+}
+
 function qId(name) {
   return `\`${String(name).replaceAll('`', '``')}\``;
 }
@@ -474,6 +503,8 @@ export function createMySQLAdapter({
   let connPromise = null;
   let canPerfMetadataLocks = true;
   let canPerfDataLockWaits = !isMariaDB;
+  let canInnodbTrxWait = !isMariaDB;
+  let canSysLockWaits = !isMariaDB;
   let canProcesslistTimeMs = isMariaDB;
   const observedAlters = new Set();
 
@@ -716,6 +747,7 @@ export function createMySQLAdapter({
     async sampleLockWaits() {
       const waits = [];
       let maxWaitMs = 0;
+      let dataLockWaitCount = 0;
 
       if (canPerfMetadataLocks) {
         try {
@@ -728,15 +760,19 @@ export function createMySQLAdapter({
                     LEFT(COALESCE(t.PROCESSLIST_INFO, ''), 500) AS query
              FROM performance_schema.metadata_locks ml
              JOIN performance_schema.threads t ON t.THREAD_ID = ml.OWNER_THREAD_ID
-             WHERE ml.LOCK_STATUS = 'PENDING'`,
+             WHERE ml.LOCK_STATUS = 'PENDING'
+               AND t.TYPE = 'FOREGROUND'
+               AND t.PROCESSLIST_USER = ?
+               AND t.PROCESSLIST_ID <> CONNECTION_ID()`,
+            [user],
           );
           for (const r of rows) {
             const ms = Number(r.durationMs ?? 0);
-            if (ms > maxWaitMs) maxWaitMs = ms;
+            if (Number.isFinite(ms) && ms > maxWaitMs) maxWaitMs = ms;
             waits.push({
               source: 'metadata_locks',
               pid: r.pid,
-              durationMs: ms,
+              durationMs: Number.isFinite(ms) ? ms : null,
               relation: r.objectName ? `${r.objectSchema}.${r.objectName}` : '',
               state: r.state || 'PENDING',
               query: r.query || '',
@@ -748,66 +784,130 @@ export function createMySQLAdapter({
       }
 
       if (canPerfDataLockWaits) {
-        try {
-          const rows = await querySafe(
-            `SELECT REQUESTING_THREAD_ID AS requestingPid,
-                    BLOCKING_THREAD_ID AS blockingPid
-             FROM performance_schema.data_lock_waits`,
-          );
-          for (const r of rows) {
-            waits.push({
-              source: 'data_lock_waits',
-              pid: r.requestingPid,
-              blockingPid: r.blockingPid,
-              durationMs: 0,
-              relation: '',
-              state: 'data_lock_wait',
-              query: '',
-            });
+        let dlwRows = [];
+        let gotWaitDuration = false;
+
+        if (canInnodbTrxWait) {
+          try {
+            dlwRows = await querySafe(
+              `SELECT req.PROCESSLIST_ID AS requestingPid,
+                      blk.PROCESSLIST_ID AS blockingPid,
+                      TIMESTAMPDIFF(MICROSECOND, trx.trx_wait_started, NOW(6)) / 1000.0 AS durationMs,
+                      LEFT(COALESCE(req.PROCESSLIST_INFO, ''), 500) AS query
+               FROM performance_schema.data_lock_waits dlw
+               JOIN performance_schema.threads req ON req.THREAD_ID = dlw.REQUESTING_THREAD_ID
+               LEFT JOIN performance_schema.threads blk ON blk.THREAD_ID = dlw.BLOCKING_THREAD_ID
+               LEFT JOIN information_schema.innodb_trx trx ON trx.trx_mysql_thread_id = req.PROCESSLIST_ID
+               WHERE req.PROCESSLIST_USER = ?
+                 AND req.PROCESSLIST_ID <> CONNECTION_ID()`,
+              [user],
+            );
+            gotWaitDuration = true;
+          } catch {
+            canInnodbTrxWait = false;
           }
-        } catch {
-          canPerfDataLockWaits = false;
+        }
+
+        if (!gotWaitDuration && canSysLockWaits) {
+          try {
+            dlwRows = await querySafe(
+              `SELECT w.waiting_pid AS requestingPid,
+                      w.blocking_pid AS blockingPid,
+                      TIME_TO_SEC(w.wait_age) * 1000 AS durationMs,
+                      LEFT(COALESCE(w.waiting_query, ''), 500) AS query
+               FROM sys.innodb_lock_waits w
+               JOIN performance_schema.threads req ON req.PROCESSLIST_ID = w.waiting_pid
+               WHERE req.PROCESSLIST_USER = ?
+                 AND w.waiting_pid <> CONNECTION_ID()`,
+              [user],
+            );
+            gotWaitDuration = true;
+          } catch {
+            canSysLockWaits = false;
+          }
+        }
+
+        if (!gotWaitDuration) {
+          try {
+            dlwRows = await querySafe(
+              `SELECT req.PROCESSLIST_ID AS requestingPid,
+                      blk.PROCESSLIST_ID AS blockingPid,
+                      LEFT(COALESCE(req.PROCESSLIST_INFO, ''), 500) AS query
+               FROM performance_schema.data_lock_waits dlw
+               JOIN performance_schema.threads req ON req.THREAD_ID = dlw.REQUESTING_THREAD_ID
+               LEFT JOIN performance_schema.threads blk ON blk.THREAD_ID = dlw.BLOCKING_THREAD_ID
+               WHERE req.PROCESSLIST_USER = ?
+                 AND req.PROCESSLIST_ID <> CONNECTION_ID()`,
+              [user],
+            );
+          } catch {
+            canPerfDataLockWaits = false;
+            dlwRows = [];
+          }
+        }
+
+        for (const r of dlwRows) {
+          dataLockWaitCount++;
+          const rawMs = r.durationMs;
+          const ms =
+            rawMs !== undefined && rawMs !== null && rawMs !== '' && Number.isFinite(Number(rawMs))
+              ? Math.max(0, Number(rawMs))
+              : null;
+          if (ms !== null && ms > maxWaitMs) {
+            maxWaitMs = ms;
+          }
+          waits.push({
+            source: 'data_lock_waits',
+            pid: r.requestingPid,
+            blockingPid: r.blockingPid,
+            durationMs: ms,
+            relation: '',
+            state: 'data_lock_wait',
+            query: r.query || '',
+          });
         }
       }
 
       try {
         let procRows;
+        const baseSelect = canProcesslistTimeMs
+          ? 'SELECT ID, USER, COMMAND, STATE, TIME, TIME_MS, INFO'
+          : 'SELECT ID, USER, COMMAND, STATE, TIME, INFO';
+        const whereClause = `FROM information_schema.PROCESSLIST
+             WHERE ID <> CONNECTION_ID()
+               AND USER = ?
+               AND COMMAND NOT IN ('Daemon', 'Sleep')`;
         if (canProcesslistTimeMs) {
           try {
-            procRows = await querySafe(
-              `SELECT ID, STATE, TIME, TIME_MS, INFO
-               FROM information_schema.PROCESSLIST
-               WHERE ID <> CONNECTION_ID()`,
-            );
+            procRows = await querySafe(`${baseSelect} ${whereClause}`, [user]);
           } catch {
             canProcesslistTimeMs = false;
             procRows = await querySafe(
-              `SELECT ID, STATE, TIME, INFO
-               FROM information_schema.PROCESSLIST
-               WHERE ID <> CONNECTION_ID()`,
+              `SELECT ID, USER, COMMAND, STATE, TIME, INFO ${whereClause}`,
+              [user],
             );
           }
         } else {
-          procRows = await querySafe(
-            `SELECT ID, STATE, TIME, INFO
-             FROM information_schema.PROCESSLIST
-             WHERE ID <> CONNECTION_ID()`,
-          );
+          procRows = await querySafe(`${baseSelect} ${whereClause}`, [user]);
         }
 
         for (const r of procRows) {
+          if (r.USER && r.USER !== user) continue;
+          const cmd = String(r.COMMAND ?? '');
+          if (cmd === 'Daemon' || cmd === 'Sleep') continue;
+
           const state = String(r.STATE ?? '');
           const info = String(r.INFO ?? '').trim();
           if (info && isAlterTableSql(info)) {
             observedAlters.add(info);
           }
-          if (/waiting|lock/i.test(state)) {
+          if (isRealMySQLLockWaitState(state)) {
             const ms = r.TIME_MS !== undefined && r.TIME_MS !== null ? Number(r.TIME_MS) : Number(r.TIME ?? 0) * 1000;
-            if (ms > maxWaitMs) maxWaitMs = ms;
+            if (Number.isFinite(ms) && ms > maxWaitMs) maxWaitMs = ms;
             waits.push({
               source: 'processlist',
               pid: r.ID,
-              durationMs: ms,
+              durationMs: Number.isFinite(ms) ? ms : null,
               relation: '',
               state,
               query: info.slice(0, 500),
@@ -818,7 +918,7 @@ export function createMySQLAdapter({
         // Ignore transient processlist errors.
       }
 
-      return { maxWaitMs, waits, observedAlters: [...observedAlters] };
+      return { maxWaitMs, waits, dataLockWaitCount, observedAlters: [...observedAlters] };
     },
 
     async collectExecutedStatements(captureCtx, extraObservedAlters = []) {

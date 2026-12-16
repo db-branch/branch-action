@@ -768,10 +768,16 @@ export function createPostgresAdapter({
       try {
         const rows = await queryRows(`
           SELECT a.pid,
+                 a.backend_type,
+                 a.usename,
                  a.state,
                  a.wait_event_type,
                  a.wait_event,
-                 EXTRACT(EPOCH FROM (now() - COALESCE(a.state_change, a.query_start))) * 1000 AS wait_ms,
+                 CASE
+                   WHEN a.wait_event_type = 'Lock'
+                     THEN EXTRACT(EPOCH FROM (now() - COALESCE(a.state_change, a.query_start))) * 1000
+                   ELSE NULL
+                 END AS wait_ms,
                  LEFT(COALESCE(a.query, ''), 500) AS query,
                  l.locktype,
                  l.mode,
@@ -782,17 +788,34 @@ export function createPostgresAdapter({
           LEFT JOIN pg_class c ON c.oid = l.relation
           WHERE a.datname = current_database()
             AND a.pid <> pg_backend_pid()
+            AND a.backend_type IN ('client backend', 'parallel worker')
+            AND a.usename = current_user
+            AND a.state = 'active'
         `);
 
         for (const r of rows) {
+          if (r.backend_type && r.backend_type !== 'client backend' && r.backend_type !== 'parallel worker') {
+            continue;
+          }
+          if (r.usename && r.usename !== user) {
+            continue;
+          }
+          if (r.state && r.state !== 'active') {
+            continue;
+          }
+
           const q = String(r.query ?? '').trim();
           if (q && /^(ALTER|CREATE|DROP|TRUNCATE|REINDEX)\b/i.test(q)) {
             observedQueries.add(q);
           }
 
           if (r.wait_event_type === 'Lock' || (r.locktype && r.granted === false)) {
-            const ms = Math.max(0, Number(r.wait_ms ?? 0));
-            if (ms > maxWaitMs) maxWaitMs = ms;
+            const ms = r.wait_ms !== null && r.wait_ms !== undefined && Number.isFinite(Number(r.wait_ms))
+              ? Math.max(0, Number(r.wait_ms))
+              : null;
+            if (ms !== null && r.wait_event_type === 'Lock' && ms > maxWaitMs) {
+              maxWaitMs = ms;
+            }
             const waitKey = `${r.pid}|${r.relation ?? ''}|${r.mode ?? ''}|${r.wait_event ?? ''}`;
             if (!seenWaitKeys.has(waitKey)) {
               seenWaitKeys.add(waitKey);
