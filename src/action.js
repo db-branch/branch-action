@@ -12,7 +12,7 @@ function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function parseBooleanInput(raw, name, defaultValue) {
+export function parseBooleanInput(raw, name, defaultValue) {
   const s = String(raw ?? '').trim().toLowerCase();
   if (!s) return defaultValue;
   if (s === 'true') return true;
@@ -20,7 +20,7 @@ function parseBooleanInput(raw, name, defaultValue) {
   throw new Error(`Input "${name}" must be a boolean ("true" or "false"), got ${JSON.stringify(raw)}`);
 }
 
-function isForkPullRequest(context) {
+export function isForkPullRequest(context) {
   const pr = context?.payload?.pull_request;
   if (!pr) return false;
   if (pr.head?.repo?.fork || pr.head?.repo === null) return true;
@@ -249,7 +249,7 @@ function waitForBranchDeleted(client, name, timing) {
   });
 }
 
-async function createAndWait(client, inputs, timing) {
+export async function createAndWait(client, inputs, timing, onCreated) {
   const created = await client.createBranch({
     name: inputs.name,
     base: inputs.base,
@@ -259,6 +259,7 @@ async function createAndWait(client, inputs, timing) {
   if (created.alreadyExists) {
     return null;
   }
+  onCreated?.();
   await pollOperation(client, created.operation.id, timing);
   return waitForBranchReady(client, inputs.name, timing);
 }
@@ -308,21 +309,19 @@ async function handleCreate(client, inputs, core, timing) {
   }
 }
 
-async function handleDelete(client, inputs, core, timing) {
+export async function deleteBranchAndWait(client, name, timing, info) {
   let del;
   try {
-    del = await client.deleteBranch(inputs.name);
+    del = await client.deleteBranch(name);
   } catch (err) {
     if (err instanceof ApiError && err.status === 409 && err.code === 'conflict') {
-      const existing = await client.getBranch(inputs.name);
+      const existing = await client.getBranch(name);
       if (!existing) {
-        core.info(`Branch "${inputs.name}" does not exist; nothing to delete.`);
-        core.setOutput('name', inputs.name);
+        info?.(`Branch "${name}" does not exist; nothing to delete.`);
         return;
       }
       if (existing.status === 'deleting') {
-        await waitForBranchDeleted(client, inputs.name, timing);
-        core.setOutput('name', inputs.name);
+        await waitForBranchDeleted(client, name, timing);
         return;
       }
     }
@@ -330,12 +329,15 @@ async function handleDelete(client, inputs, core, timing) {
   }
 
   if (del.notFound) {
-    core.info(`Branch "${inputs.name}" does not exist; nothing to delete.`);
-    core.setOutput('name', inputs.name);
+    info?.(`Branch "${name}" does not exist; nothing to delete.`);
     return;
   }
 
   await pollOperation(client, del.operation.id, timing);
+}
+
+async function handleDelete(client, inputs, core, timing) {
+  await deleteBranchAndWait(client, inputs.name, timing, (msg) => core.info(msg));
   core.setOutput('name', inputs.name);
 }
 
