@@ -26891,7 +26891,7 @@ function waitForBranchDeleted(client, name, timing) {
     }
   });
 }
-async function createAndWait(client, inputs, timing) {
+async function createAndWait(client, inputs, timing, onCreated) {
   const created = await client.createBranch({
     name: inputs.name,
     base: inputs.base,
@@ -26901,6 +26901,7 @@ async function createAndWait(client, inputs, timing) {
   if (created.alreadyExists) {
     return null;
   }
+  onCreated?.();
   await pollOperation(client, created.operation.id, timing);
   return waitForBranchReady(client, inputs.name, timing);
 }
@@ -26944,32 +26945,32 @@ async function handleCreate(client, inputs, core, timing) {
     core.setOutput(key, val);
   }
 }
-async function handleDelete(client, inputs, core, timing) {
+async function deleteBranchAndWait(client, name, timing, info2) {
   let del;
   try {
-    del = await client.deleteBranch(inputs.name);
+    del = await client.deleteBranch(name);
   } catch (err) {
     if (err instanceof ApiError && err.status === 409 && err.code === "conflict") {
-      const existing = await client.getBranch(inputs.name);
+      const existing = await client.getBranch(name);
       if (!existing) {
-        core.info(`Branch "${inputs.name}" does not exist; nothing to delete.`);
-        core.setOutput("name", inputs.name);
+        info2?.(`Branch "${name}" does not exist; nothing to delete.`);
         return;
       }
       if (existing.status === "deleting") {
-        await waitForBranchDeleted(client, inputs.name, timing);
-        core.setOutput("name", inputs.name);
+        await waitForBranchDeleted(client, name, timing);
         return;
       }
     }
     throw err;
   }
   if (del.notFound) {
-    core.info(`Branch "${inputs.name}" does not exist; nothing to delete.`);
-    core.setOutput("name", inputs.name);
+    info2?.(`Branch "${name}" does not exist; nothing to delete.`);
     return;
   }
   await pollOperation(client, del.operation.id, timing);
+}
+async function handleDelete(client, inputs, core, timing) {
+  await deleteBranchAndWait(client, inputs.name, timing, (msg) => core.info(msg));
   core.setOutput("name", inputs.name);
 }
 async function runAction({

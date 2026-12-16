@@ -1,0 +1,26 @@
+name: Migration Check (MySQL)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  migration-check:
+    runs-on: ubuntu-latest # or self-hosted for private networks
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check MySQL migrations on disposable branch
+        uses: db-branch/branch-action/migration-check@v1
+        with:
+          host: ${{ vars.DB_BRANCH_HOST }}
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
+          base: shop-mysql
+          migrate-command: npx prisma migrate deploy
+          fail-on: blocking-ddl
+          language: en

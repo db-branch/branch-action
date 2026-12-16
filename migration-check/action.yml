@@ -1,0 +1,94 @@
+name: 'DB Branch Migration Check'
+description: 'Run PR database migrations on a disposable db-branch clone and comment schema diff, duration, lock waits, row counts, and online DDL status.'
+author: 'db-branch'
+branding:
+  icon: 'database'
+  color: 'blue'
+
+inputs:
+  host:
+    description: 'db-branch server HTTPS URL (for example https://db.example.com:7080)'
+    required: true
+  token:
+    description: 'db-branch API token (branches scope recommended)'
+    required: true
+  base:
+    description: 'Base database name to clone from'
+    required: true
+  migrate-command:
+    description: 'Shell command to run migrations (e.g. "npx prisma migrate deploy", "bundle exec rails db:migrate", "flyway migrate", "atlas migrate apply")'
+    required: true
+  name:
+    description: 'Optional disposable branch name prefix. Defaults to "mc-<pr>-<run_id>" or "mc-run-<run_id>".'
+    required: false
+  ttl:
+    description: 'Safety-net branch lifetime as a Go duration (for example "1h" or "30m").'
+    required: false
+    default: '1h'
+  ca-cert:
+    description: 'PEM-encoded CA or self-signed certificate used to verify the db-branch server TLS certificate.'
+    required: false
+  insecure-skip-tls-verify:
+    description: 'DEPRECATED / INSECURE: Set to "true" to skip TLS certificate verification. Use ca-cert instead.'
+    required: false
+    default: 'false'
+  wait-timeout:
+    description: 'Maximum time to wait for branch creation or deletion (Go duration such as "5m").'
+    required: false
+    default: '5m'
+  fail-on:
+    description: 'When to fail the step: "none", "blocking-ddl", or "error".'
+    required: false
+    default: 'error'
+  comment:
+    description: 'Whether to create or update a single PR comment with the migration report ("true" or "false").'
+    required: false
+    default: 'true'
+  language:
+    description: 'PR comment language: "en" or "ja".'
+    required: false
+    default: 'en'
+  keep-on-failure:
+    description: 'Keep the primary disposable branch when the migration command fails ("true" or "false").'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used to post and update the PR comment.'
+    required: false
+    default: ${{ github.token }}
+  database:
+    description: 'Target database/schema name (optional; defaults to the DSN database on PostgreSQL or all non-system schemas on MySQL/MariaDB).'
+    required: false
+  row-count-threshold:
+    description: 'Run exact COUNT(*) only on tables whose estimated row count is at or below this threshold; larger tables report catalog estimates.'
+    required: false
+    default: '100000'
+  lock-poll-interval:
+    description: 'Sampling interval for lock wait polling while the migration runs (Go duration such as "100ms").'
+    required: false
+    default: '100ms'
+  working-directory:
+    description: 'Working directory in which to execute migrate-command.'
+    required: false
+
+outputs:
+  summary:
+    description: 'Single-line migration check conclusion summary'
+  status:
+    description: 'Check outcome: "passed", "failed", or "blocking-ddl"'
+  migration-count:
+    description: 'Number of detected DDL operations'
+  duration-ms:
+    description: 'Migration command execution duration in milliseconds'
+  max-lock-wait-ms:
+    description: 'Maximum observed lock wait in milliseconds'
+  has-blocking-ddl:
+    description: 'Whether any DDL was classified as table-copying or lock-blocking ("true" or "false")'
+  comment-id:
+    description: 'ID of the created or updated PR comment'
+  comment-url:
+    description: 'URL of the created or updated PR comment'
+
+runs:
+  using: 'node24'
+  main: 'dist/index.js'

@@ -1,6 +1,8 @@
 # db-branch GitHub Action
 
-Create an isolated MySQL, MariaDB, or PostgreSQL database branch for every pull request in seconds, run migrations and tests against real data, and delete it automatically when the PR closes.
+[日本語 (README.ja.md)](README.ja.md)
+
+Create an isolated MySQL, MariaDB, or PostgreSQL database branch for every pull request in seconds, run migrations and tests against real data, preview migration safety on PR comments, and delete branches automatically when the PR closes.
 
 ## Quick start
 
@@ -129,6 +131,88 @@ jobs:
 - [PostgreSQL PR workflow with migrations](examples/pr-postgres.yml)
 - [MySQL PR workflow with migrations](examples/pr-mysql.yml)
 - [Self-hosted runner with self-signed TLS](examples/self-hosted.yml)
+- [PR migration check (MySQL)](examples/migration-check-mysql.yml)
+- [PR migration check (PostgreSQL)](examples/migration-check-postgres.yml)
+
+---
+
+## Migration Check (`db-branch/branch-action/migration-check@v1`)
+
+Run your migration command against a disposable db-branch clone on every pull request and post (or update) a single PR comment showing:
+
+1. **One-line conclusion** at the top (migration count, total duration, max lock wait, and any table-copying / blocking DDL).
+2. **Schema diff** (`diff` block, automatically collapsed when long): normalized `information_schema` DDL for MySQL 8.0/8.4 & MariaDB, or normalized `pg_dump --schema-only` (with `pg_catalog` fallback) for PostgreSQL 16–18.
+3. **Lock wait sampling**: concurrent polling of `performance_schema.metadata_locks` / `data_lock_waits` + `information_schema.PROCESSLIST` (MySQL/MariaDB) or `pg_locks` + `pg_stat_activity` (PostgreSQL).
+4. **Table row counts**: exact `COUNT(*)` up to `row-count-threshold` (default `100000`) and catalog statistics above, labeled explicitly.
+5. **Online DDL classification**:
+   - **MySQL / MariaDB**: captures executed statements (via `performance_schema`, `general_log`, or `PROCESSLIST`) and replays each `ALTER TABLE` on a second disposable branch with `ALGORITHM=INSTANT` and `ALGORITHM=INPLACE, LOCK=NONE`. Note: on `db-branch` 0.7+, the default `light` MySQL profile disables `performance_schema`; enable `db-branch settings set core branch.mysql_performance_schema=true` if you want full statement capture and `INSTANT`/`INPLACE` dry-run probing. Otherwise, uncaptured changes are reported honestly as `Unknown`.
+   - **PostgreSQL 16–18**: evaluates observed `pg_locks` (`AccessExclusiveLock`, `ShareLock`, etc.) and PostgreSQL DDL rules (e.g. `ADD COLUMN` with non-volatile default on PG 11+ is metadata-only, while `ALTER COLUMN TYPE`, `SET NOT NULL`, and non-`CONCURRENTLY` indexes block). Ambiguous operations are reported as `Unknown`.
+
+### Quick start (`migration-check@v1`)
+
+```yaml
+name: Migration Check
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  migration-check:
+    runs-on: ubuntu-latest # or self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: db-branch/branch-action/migration-check@v1
+        with:
+          host: ${{ vars.DB_BRANCH_HOST }}
+          token: ${{ secrets.DB_BRANCH_TOKEN }}
+          ca-cert: ${{ vars.DB_BRANCH_CA_CERT }}
+          base: prod-masked
+          migrate-command: npx prisma migrate deploy
+          fail-on: blocking-ddl
+          language: en
+```
+
+Connection environment variables (`DATABASE_URL`, `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_DATABASE`, `DB_NAME`, `DB_BRANCH_NAME`) are passed to `migrate-command`, and passwords/DSNs are automatically masked. Disposable branches are always deleted after the check (pass `keep-on-failure: true` to inspect a failed branch).
+
+### `migration-check` Inputs
+
+| Input | Required | Default | Description |
+|---|---|---|---|
+| `host` | Yes | — | db-branch server HTTPS URL (`https://<node>:7080`). |
+| `token` | Yes | — | db-branch API token (`branches` scope recommended). |
+| `base` | Yes | — | Base database name to clone from. |
+| `migrate-command` | Yes | — | Shell command to run migrations (e.g. `npx prisma migrate deploy`, `bundle exec rails db:migrate`, `flyway migrate`, `atlas migrate apply`). |
+| `name` | No | `mc-<pr>-<run_id>` | Disposable branch name prefix (normalized to <=32 chars; dry-run branch appends `-ddl`). |
+| `ttl` | No | `1h` | Safety-net branch lifetime (Go duration). |
+| `ca-cert` | No | — | PEM certificate for self-signed TLS nodes. |
+| `insecure-skip-tls-verify` | No | `false` | Deprecated / insecure. Disables TLS verification. |
+| `wait-timeout` | No | `5m` | Maximum time to wait for branch creation or deletion. |
+| `fail-on` | No | `error` | When to fail the step: `none`, `blocking-ddl`, or `error`. |
+| `comment` | No | `true` | Create or update a single PR comment with the report. |
+| `language` | No | `en` | Report language: `en` or `ja`. |
+| `keep-on-failure` | No | `false` | Keep the primary disposable branch if `migrate-command` fails. |
+| `github-token` | No | `${{ github.token }}` | Token used to post/update PR comments. |
+| `database` | No | — | Optional database/schema override. |
+| `row-count-threshold` | No | `100000` | Exact `COUNT(*)` threshold; larger tables use catalog estimates. |
+| `lock-poll-interval` | No | `100ms` | Lock-wait sampling interval (Go duration). |
+| `working-directory` | No | — | Working directory for `migrate-command`. |
+
+### `migration-check` Outputs
+
+| Output | Description |
+|---|---|
+| `summary` | Single-line conclusion summary |
+| `status` | `passed`, `failed`, or `blocking-ddl` |
+| `migration-count` | Number of detected DDL operations |
+| `duration-ms` | Migration execution time in milliseconds |
+| `max-lock-wait-ms` | Maximum observed lock wait in milliseconds |
+| `has-blocking-ddl` | `true` if any DDL was classified as table-copying or lock-blocking |
+| `comment-id` | ID of the created or updated PR comment |
+| `comment-url` | HTML URL of the created or updated PR comment |
 
 ## Naming, non-PR events, and security notes
 
